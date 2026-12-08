@@ -35,6 +35,7 @@ typedef const SID *PCSID;
 #define _r_res_loadimage(out, module, type, name, format, width, height)                                               \
 	_r_res_loadimage (module, type, name, format, width, height, out)
 #define _r_res_loadresource(out, module, type, name, language) _r_res_loadresource (module, type, name, language, out)
+#define _r_res_queryversion(out, block) _r_res_queryversion (block, out)
 #define _r_imagelist_create(out, width, height, flags, count, grow)                                                    \
 	_r_imagelist_create (width, height, flags, count, grow, out)
 #define _r_imagelist_getsystem(out, size) _r_imagelist_getsystem (size, out)
@@ -94,6 +95,17 @@ static inline NTSTATUS sw_compat_filehash (PR_STRING_PTR output, LPCWSTR algorit
 #define _r_str_environmentexpandstring(out, environment, name)                                                         \
 	_r_str_environmentexpandstring (environment, (PR_STRINGREF)(name), out)
 #define _r_str_fromguid(out, guid, upper) _r_str_fromguid ((LPGUID)(guid), upper, out)
+static inline NTSTATUS sw_compat_str_fromsid (PR_STRING_PTR output, PSID sid)
+{
+	if (!sid)
+	{
+		*output = NULL;
+		return STATUS_INVALID_SID;
+	}
+
+	return _r_str_fromsid (sid, output);
+}
+#define _r_str_fromsid sw_compat_str_fromsid
 #define _r_unixtime_to_filetime(out, time) _r_unixtime_to_filetime (time, out)
 #define _r_calc_filetime2largeinteger(out, time) _r_calc_filetime2largeinteger (time, out)
 #define _r_path_geticon(path, icon, index) _r_path_geticon ((PR_STRINGREF)(path), index, icon)
