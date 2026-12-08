@@ -54,12 +54,17 @@ BOOLEAN _wfp_initialize (
 	_In_ HANDLE engine_handle
 );
 
-VOID _wfp_uninitialize (
+BOOLEAN _wfp_uninitialize (
 	_In_ HANDLE engine_handle,
 	_In_ BOOLEAN is_full
 );
 
-VOID _wfp_installfilters (
+BOOLEAN _wfp_enablefilters (
+	_In_opt_ HWND hwnd,
+	_In_ HANDLE engine_handle
+);
+
+BOOLEAN _wfp_installfilters (
 	_In_ HANDLE engine_handle
 );
 
@@ -98,29 +103,11 @@ ULONG _wfp_createfilter (
 
 VOID _wfp_clearfilter_ids ();
 
-VOID _wfp_destroyfilters (
-	_In_ HANDLE engine_handle
-);
-
-VOID _wfp_destroyfilters_array (
+BOOLEAN _wfp_destroyfilters_array (
 	_In_ HANDLE engine_handle,
 	_Inout_ PR_ARRAY guids,
 	_In_ LPCWSTR file_name,
 	_In_ ULONG line
-);
-
-BOOLEAN _wfp_createrulefilter (
-	_In_ HANDLE engine_handle,
-	_In_ ENUM_TYPE_DATA filter_type,
-	_In_opt_ LPCWSTR filter_name,
-	_In_opt_ ULONG app_hash,
-	_In_opt_ PITEM_FILTER_CONFIG filter_config,
-	_In_opt_ PCR_STRINGREF rule_remote,
-	_In_opt_ PCR_STRINGREF rule_local,
-	_In_ UINT8 weight,
-	_In_ FWP_ACTION_TYPE action,
-	_In_ UINT32 flags,
-	_Inout_opt_ PR_ARRAY guids
 );
 
 BOOLEAN _wfp_createrulefilters (
@@ -134,13 +121,6 @@ BOOLEAN _wfp_createrulefilters (
 BOOLEAN _wfp_createappfilters (
 	_In_ HANDLE engine_handle,
 	_In_ PR_LIST rules,
-	_In_ LPCWSTR file_name,
-	_In_ ULONG line,
-	_In_ BOOLEAN is_intransact
-);
-
-BOOLEAN _wfp_createglobalfilters (
-	_In_ HANDLE engine_handle,
 	_In_ LPCWSTR file_name,
 	_In_ ULONG line,
 	_In_ BOOLEAN is_intransact
@@ -164,7 +144,7 @@ VOID NTAPI _wfp_applythread (
 	_In_ PVOID arglist
 );
 
-VOID _wfp_firewallenable (
+BOOLEAN _wfp_firewallenable (
 	_In_ BOOLEAN is_enable
 );
 

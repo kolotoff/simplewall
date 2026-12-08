@@ -109,7 +109,10 @@ HICON _app_icons_getsafeapp_hicon (
 		return icon_info->app_hicon ? CopyIcon (icon_info->app_hicon) : NULL;
 
 	if (_r_obj_isstringempty (ptr_app->real_path))
+	{
+		_r_obj_dereference (ptr_app);
 		return NULL;
+	}
 
 	if (_r_config_getboolean (L"IsIconsHidden", FALSE, NULL) || !_app_isappvalidbinary (ptr_app->real_path))
 	{
@@ -145,22 +148,8 @@ VOID _app_icons_loaddefaults (
 
 	icon_info = _app_icons_getdefault ();
 
-	if (out_hicon)
-	{
-		if (*out_hicon == NULL && type == DATA_APP_UWP)
-		{
-			if (type == DATA_APP_UWP)
-			{
-				if (icon_info->uwp_hicon)
-					*out_hicon = CopyIcon (icon_info->uwp_hicon);
-			}
-			else
-			{
-				if (icon_info->app_hicon)
-					*out_hicon = CopyIcon (icon_info->app_hicon);
-			}
-		}
-	}
+	if (out_hicon && !*out_hicon)
+		*out_hicon = _app_icons_getdefaulttype_hicon (type, icon_info);
 
 	if (out_icon_id)
 	{

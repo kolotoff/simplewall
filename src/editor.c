@@ -144,13 +144,6 @@ PR_STRING _app_editor_getrulesfromlistview (
 
 			if (!_r_obj_isstringempty2 (string))
 			{
-				// check maximum length of one rule
-				if ((_r_str_getlength2 (&sb.string->sr) + _r_str_getlength2 (&string->sr)) > RULE_RULE_CCH_MAX)
-				{
-					_r_obj_dereference (string);
-					break;
-				}
-
 				_r_obj_appendstringbuilder2 (&sb, &string->sr);
 				_r_obj_appendstringbuilder2 (&sb, &divider_sr);
 			}
@@ -180,7 +173,6 @@ VOID _app_editor_setrulestolistview (
 )
 {
 	R_STRINGREF first_part, remaining_part;
-	ITEM_ADDRESS address_checker;
 	PR_STRING rule_string;
 	INT item_id = 0;
 
@@ -194,9 +186,6 @@ VOID _app_editor_setrulestolistview (
 	while (remaining_part.length != 0)
 	{
 		_r_str_splitatchar (&remaining_part, DIVIDER_RULE[0], &first_part, &remaining_part);
-
-		if (!_app_parserulestring (&first_part, &address_checker))
-			continue; // do not add to listview when it cannot be parsed!
 
 		rule_string = _r_obj_createstring2 (&first_part);
 
@@ -240,7 +229,7 @@ INT_PTR CALLBACK EditorRuleProc (
 			_r_edit_settextlimit (
 				hwnd,
 				IDC_RULE_ID,
-				_r_calc_clamp (RULE_RULE_CCH_MAX - (LONG)(context->current_length) - 1, 1, RULE_RULE_CCH_MAX)
+				_r_calc_clamp (RULE_RULE_CCH_MAX - (LONG)context->current_length - (context->current_length != 0), 1, RULE_RULE_CCH_MAX)
 			);
 
 			_r_edit_setcuebanner (hwnd, IDC_RULE_ID, L"Example: 192.168.0.1;192.168.0.17");
@@ -340,9 +329,8 @@ INT_PTR CALLBACK EditorRuleProc (
 				case IDC_SAVE:
 				{
 					R_STRINGREF first_part, remaining_part;
-					WCHAR rule_string[0x100];
 					ITEM_ADDRESS address;
-					PR_STRING string;
+					PR_STRING string, rule_string;
 					INT item_id;
 
 					if (!_r_ctrl_isenabled (hwnd, IDC_SAVE))
@@ -366,30 +354,35 @@ INT_PTR CALLBACK EditorRuleProc (
 					}
 
 					context = _app_editor_getcontext (hwnd);
-
 					if (!context)
+					{
+						_r_obj_dereference (string);
 						return FALSE;
+					}
 
 					_r_obj_initializestringref2 (&remaining_part, &string->sr);
 
+					while (remaining_part.length != 0)
+					{
+						_r_str_splitatchar (&remaining_part, DIVIDER_RULE[0], &first_part, &remaining_part);
+						if (!_app_parserulestring (&first_part, &address))
+						{
+							_r_edit_showballoontip (hwnd, IDC_RULE_ID, 0, NULL, _r_locale_getstring (IDS_STATUS_SYNTAX_ERROR));
+							_r_ctrl_enable (hwnd, IDC_SAVE, FALSE);
+							_r_obj_dereference (string);
+							return FALSE;
+						}
+					}
+
+					_r_obj_initializestringref2 (&remaining_part, &string->sr);
 					item_id = _r_listview_getitemcount (context->hwnd, context->listview_id);
 
 					while (remaining_part.length != 0)
 					{
 						_r_str_splitatchar (&remaining_part, DIVIDER_RULE[0], &first_part, &remaining_part);
-
-						if (!_app_parserulestring (&first_part, &address))
-						{
-							_r_edit_showballoontip (hwnd, IDC_RULE_ID, 0, NULL, _r_locale_getstring (IDS_STATUS_SYNTAX_ERROR));
-							_r_ctrl_enable (hwnd, IDC_SAVE, FALSE);
-
-							return FALSE;
-						}
-
-						_r_str_copystring (rule_string, RTL_NUMBER_OF (rule_string), &first_part);
-						_r_listview_additem (context->hwnd, context->listview_id, item_id, rule_string, I_DEFAULT, I_DEFAULT, I_DEFAULT);
-
-						item_id += 1;
+						rule_string = _r_obj_createstring2 (&first_part);
+						_r_listview_additem (context->hwnd, context->listview_id, item_id++, rule_string->buffer, I_DEFAULT, I_DEFAULT, I_DEFAULT);
+						_r_obj_dereference (rule_string);
 					}
 
 					if (context->item_id != INT_ERROR)
@@ -1661,6 +1654,7 @@ INT_PTR CALLBACK EditorProc (
 
 					HWND hmain, hpage_apps, hpage_general, hpage_rule;
 					PR_LIST rules = NULL;
+					PR_LIST changed_rules = NULL;
 					PITEM_RULE ptr_rule;
 					PR_STRING string;
 					WCHAR buffer[0x80];
@@ -1794,36 +1788,33 @@ INT_PTR CALLBACK EditorProc (
 
 						_r_obj_movereference ((PVOID_PTR)&context->ptr_app->comment, string);
 
-						if (hpage_rule)
+						hmain = _r_app_gethwnd ();
+						if (hpage_rule && hmain)
 						{
-							_r_queuedlock_acquireshared (&lock_rules);
-
+							changed_rules = _r_obj_createlist (0x10, &_r_obj_dereference);
 							for (INT i = 0; i < _r_listview_getitemcount (hpage_rule, IDC_APP_RULES_ID); i++)
 							{
 								rule_idx = _app_listview_getitemcontext (hpage_rule, IDC_APP_RULES_ID, i);
-								ptr_rule = (PITEM_RULE)_r_obj_getlistitem (rules_list, rule_idx);
-
+								ptr_rule = _app_getrulebyid (rule_idx);
 								if (!ptr_rule)
 									continue;
 
-								hmain = _r_app_gethwnd ();
-
-								if (hmain)
-								{
-									listview_id = _app_listview_getbytype (ptr_rule->type);
-
-									if (listview_id != 0)
-									{
-										item_id = _app_listview_finditem (hmain, listview_id, rule_idx);
-
-										if (item_id != INT_ERROR)
-											_app_setruletoapp (hmain, ptr_rule, item_id, context->ptr_app, _r_listview_isitemchecked (hpage_rule, IDC_APP_RULES_ID, i));
-									}
-								}
+								listview_id = _app_listview_getbytype (ptr_rule->type);
+								item_id = listview_id ? _app_listview_finditem (hmain, listview_id, rule_idx) : INT_ERROR;
+								if (_app_setruletoapp (hmain, ptr_rule, item_id, context->ptr_app, _r_listview_isitemchecked (hpage_rule, IDC_APP_RULES_ID, i)))
+									_r_obj_addlistitem (changed_rules, ptr_rule, NULL);
+								else
+									_r_obj_dereference (ptr_rule);
 							}
-
-							_r_queuedlock_releaseshared (&lock_rules);
 						}
+					}
+
+					if (changed_rules)
+					{
+						if (!_r_obj_isempty2 (changed_rules) && _wfp_isfiltersinstalled ())
+							_wfp_createrulefilters (_wfp_getenginehandle (), changed_rules, DBG_ARG, FALSE);
+
+						_r_obj_dereference (changed_rules);
 					}
 
 					// apply filter

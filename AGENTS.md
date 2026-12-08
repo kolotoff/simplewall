@@ -26,7 +26,7 @@ Get-FileHash .\temp\public-sdk-build\simplewall.exe
 
 The script obtains the pinned public SDK in `temp/deps/routine`, prepares a separate SDK copy, and restores C++/WinRT from `packages.config`. The first run needs access to GitHub and NuGet. Build diagnostics are in `temp/public-sdk-build.log`. The compatibility executable is linked without a PDB. Use the same MSVC and SDK versions when comparing hashes.
 
-For public SDK API or signature errors, start with `tools/public-sdk/routine-compat.h`. This is an experimental compile-and-link build. The **Add app** dialog selects one file at a time. Use the VM workflow above for runtime checks.
+For public SDK API or signature errors, start with `tools/public-sdk/routine-compat.h`. This is an experimental compile-and-link build. Use the VM workflow above for runtime checks.
 
 ## Trace changes through the code
 

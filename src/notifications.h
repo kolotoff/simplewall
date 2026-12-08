@@ -22,6 +22,15 @@ typedef struct _NOTIFY_CONTEXT
 	ULONG app_hash;
 } NOTIFY_CONTEXT, *PNOTIFY_CONTEXT;
 
+typedef struct _NOTIFY_DETAILS
+{
+	PITEM_LOG log;
+	PR_STRING address;
+	PR_STRING host;
+	PR_STRING signature;
+	HICON icon;
+} NOTIFY_DETAILS, *PNOTIFY_DETAILS;
+
 _Ret_maybenull_
 HWND _app_notify_getwindow (
 	_In_opt_ PITEM_LOG ptr_log
@@ -44,9 +53,7 @@ BOOLEAN _app_notify_command (
 );
 
 BOOLEAN _app_notify_addobject (
-	_In_ HWND hwnd,
-	_In_ PITEM_LOG ptr_log,
-	_Inout_ PITEM_APP ptr_app
+	_In_ PITEM_LOG ptr_log
 );
 
 VOID _app_notify_freeobject (

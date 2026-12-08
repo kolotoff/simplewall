@@ -3,51 +3,57 @@
 
 #include "global.h"
 
+static R_QUEUED_LOCK log_file_lock = PR_QUEUED_LOCK_INIT;
+
+static VOID _app_loginitfile (
+	_In_ HANDLE hfile
+);
+
 VOID _app_loginit (
 	_In_ BOOLEAN is_install
 )
 {
-	HANDLE current_handle, new_handle;
-	PR_STRING log_path;
+	PR_STRING log_path = NULL;
 	NTSTATUS status;
 
-	current_handle = _InterlockedCompareExchangePointer ((volatile PVOID_PTR)&config.hlogfile, NULL, config.hlogfile);
+	_r_queuedlock_acquireexclusive (&log_file_lock);
 
-	// reset log handle
-	if (current_handle)
-		NtClose (current_handle);
-
-	if (!is_install || !_r_config_getboolean (L"IsLogEnabled", FALSE, NULL))
-		return; // already closed or not enabled
-
-	log_path = _app_getlogpath ();
-
-	if (!log_path)
-		return;
-
-	status = _r_fs_createfile (&new_handle, &log_path->sr, FILE_OPEN_IF, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_ATTRIBUTE_NORMAL, 0, FALSE, NULL);
-
-	if (NT_SUCCESS (status))
+	if (config.hlogfile)
 	{
-		_app_loginitfile (new_handle);
-
-		current_handle = _InterlockedCompareExchangePointer ((volatile PVOID_PTR)&config.hlogfile, new_handle, NULL);
-
-		if (current_handle)
-			NtClose (new_handle);
+		NtClose (config.hlogfile);
+		config.hlogfile = NULL;
 	}
 
-	_r_obj_dereference (log_path);
+	if (is_install && _r_config_getboolean (L"IsLogEnabled", FALSE, NULL))
+		log_path = _app_getlogpath ();
+
+	if (log_path)
+	{
+		HANDLE hfile;
+
+		status = _r_fs_createfile (&hfile, &log_path->sr, FILE_OPEN_IF, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_ATTRIBUTE_NORMAL, 0, FALSE, NULL);
+
+		if (NT_SUCCESS (status))
+		{
+			_app_loginitfile (hfile);
+			config.hlogfile = hfile;
+		}
+
+		_r_obj_dereference (log_path);
+	}
+
+	_r_queuedlock_releaseexclusive (&log_file_lock);
 }
 
-VOID _app_loginitfile (
+static VOID _app_loginitfile (
 	_In_ HANDLE hfile
 )
 {
 	BYTE bom[] = {0xFF, 0xFE};
 	LONG64 file_size;
 
-	_r_fs_getsize (NULL, hfile, &file_size);
+	if (!NT_SUCCESS (_r_fs_getsize (NULL, hfile, &file_size)))
+		return;
 
 	if (file_size == 0)
 	{
@@ -69,7 +75,7 @@ ULONG _app_getloghash (
 	_r_str_printf (
 		buffer,
 		RTL_NUMBER_OF (buffer),
-		L"%" TEXT (PRIu8) L"_%" TEXT (PR_ULONG) L"_%" TEXT (PRIu8) L"_%" TEXT (PRIu8) L"_%" TEXT (PRIu16) L"_%" TEXT (PRIu16) L"_%s_%s_*#JFS$_(@$)@($+&+_@_LF",
+		L"%" TEXT (PRIu8) L"_%" TEXT (PR_ULONG) L"_%" TEXT (PRIu8) L"_%" TEXT (PRIu8) L"_%" TEXT (PRIu16) L"_%" TEXT (PRIu16) L"_%s_%s_%" TEXT (PRIu8) L"_%" TEXT (PRIu64),
 		ptr_log->af,
 		ptr_log->app_hash,
 		ptr_log->protocol,
@@ -77,7 +83,9 @@ ULONG _app_getloghash (
 		ptr_log->remote_port,
 		ptr_log->local_port,
 		_r_obj_getstring (ptr_log->remote_addr_str),
-		_r_obj_getstring (ptr_log->local_addr_str)
+		_r_obj_getstring (ptr_log->local_addr_str),
+		ptr_log->is_allow,
+		ptr_log->filter_id
 	);
 
 	return _r_str_gethash2 (buffer, TRUE);
@@ -123,7 +131,7 @@ BOOLEAN _app_islogfound (
 	return is_found;
 }
 
-BOOLEAN _app_logislimitreached (
+static BOOLEAN _app_logislimitreached (
 	_In_ HANDLE hfile
 )
 {
@@ -131,35 +139,72 @@ BOOLEAN _app_logislimitreached (
 
 	limit = _r_config_getlong64 (L"LogSizeLimitKb", LOG_SIZE_LIMIT_DEFAULT, NULL);
 
-	if (!limit)
+	if (limit <= 0 || !NT_SUCCESS (_r_fs_getsize (NULL, hfile, &file_size)))
 		return FALSE;
-
-	_r_fs_getsize (NULL, hfile, &file_size);
 
 	return (file_size >= (_r_calc_kilobytes2bytes64 (limit)));
 }
 
-VOID _app_logclear (
-	_In_opt_ HANDLE hfile
-)
+BOOLEAN _app_loghasfile ()
+{
+	PR_STRING log_path;
+	BOOLEAN is_found = FALSE;
+
+	_r_queuedlock_acquireshared (&log_file_lock);
+
+	if (config.hlogfile)
+	{
+		is_found = TRUE;
+	}
+	else
+	{
+		log_path = _app_getlogpath ();
+
+		if (log_path)
+		{
+			is_found = _r_fs_isexists (&log_path->sr);
+			_r_obj_dereference (log_path);
+		}
+	}
+
+	_r_queuedlock_releaseshared (&log_file_lock);
+
+	return is_found;
+}
+
+VOID _app_logflush ()
+{
+	_r_queuedlock_acquireexclusive (&log_file_lock);
+
+	if (config.hlogfile)
+		_r_fs_flushfile (config.hlogfile);
+
+	_r_queuedlock_releaseexclusive (&log_file_lock);
+}
+
+VOID _app_logclear ()
 {
 	PR_STRING log_path;
 
-	if (hfile)
-	{
-		_r_fs_clearfile (hfile);
+	_r_queuedlock_acquireexclusive (&log_file_lock);
 
-		_app_loginitfile (hfile);
+	if (config.hlogfile)
+	{
+		_r_fs_clearfile (config.hlogfile);
+		_app_loginitfile (config.hlogfile);
+	}
+	else
+	{
+		log_path = _app_getlogpath ();
+
+		if (log_path)
+		{
+			_r_fs_deletefile (&log_path->sr, NULL);
+			_r_obj_dereference (log_path);
+		}
 	}
 
-	log_path = _app_getlogpath ();
-
-	if (!log_path)
-		return;
-
-	_r_fs_deletefile (&log_path->sr, NULL);
-
-	_r_obj_dereference (log_path);
+	_r_queuedlock_releaseexclusive (&log_file_lock);
 }
 
 VOID _app_logclear_ui (
@@ -177,18 +222,45 @@ VOID _app_logclear_ui (
 	_r_queuedlock_releaseexclusive (&lock_loglist);
 }
 
+static PR_STRING _app_log_escape_field (
+	_In_ LPCWSTR field
+)
+{
+	PR_STRING escaped;
+	LPWSTR output;
+	ULONG_PTR count = 0, length = 0;
+
+	for (LPCWSTR input = field; *input; input++, length++)
+	{
+		if (*input == L'"')
+			count++;
+	}
+
+	if (!count)
+		return NULL;
+
+	escaped = _r_obj_createstring_ex (NULL, (length + count) * sizeof (WCHAR));
+	output = escaped->buffer;
+
+	for (LPCWSTR input = field; *input; input++)
+	{
+		if (*input == L'"')
+			*output++ = L'"';
+
+		*output++ = *input;
+	}
+
+	return escaped;
+}
+
 VOID _app_logwrite (
 	_In_ PITEM_LOG ptr_log
 )
 {
 	PR_STRING buffer, date_string, direction_string, local_port_string, remote_port_string, path = NULL;
 	PITEM_APP ptr_app;
-	HANDLE current_handle;
-
-	current_handle = _InterlockedCompareExchangePointer ((volatile PVOID_PTR)&config.hlogfile, NULL, NULL);
-
-	if (!current_handle)
-		return;
+	LPCWSTR fields[11];
+	PR_STRING escaped[RTL_NUMBER_OF (fields)];
 
 	// parse path
 	ptr_app = _app_getappitem (ptr_log->app_hash);
@@ -207,27 +279,66 @@ VOID _app_logwrite (
 	remote_port_string = _app_formatport (ptr_log->remote_port, ptr_log->protocol);
 	local_port_string = _app_formatport (ptr_log->local_port, ptr_log->protocol);
 
+	fields[0] = _r_obj_getstringordefault (date_string, _r_locale_getstring (IDS_STATUS_EMPTY));
+	fields[1] = _r_obj_getstringordefault (ptr_log->username, _r_locale_getstring (IDS_STATUS_EMPTY));
+	fields[2] = _r_obj_getstringordefault (path ? path : ptr_log->path, _r_locale_getstring (IDS_STATUS_EMPTY));
+	fields[3] = _r_obj_getstringordefault (ptr_log->local_addr_str, _r_locale_getstring (IDS_STATUS_EMPTY));
+	fields[4] = _r_obj_getstringordefault (local_port_string, L"<unknown local port>");
+	fields[5] = _r_obj_getstringordefault (ptr_log->remote_addr_str, _r_locale_getstring (IDS_STATUS_EMPTY));
+	fields[6] = _r_obj_getstringordefault (remote_port_string, L"<unknown remote port>");
+	fields[7] = _r_obj_getstringordefault (ptr_log->protocol_str, SZ_DIRECTION_ANY);
+	fields[8] = _r_obj_getstringordefault (ptr_log->layer_name, L"<unknown layer>");
+	fields[9] = _r_obj_getstringordefault (ptr_log->filter_name, L"<unknown filter>");
+	fields[10] = _r_obj_getstringordefault (direction_string, L"<unknown direction>");
+
+	for (ULONG_PTR i = 0; i < RTL_NUMBER_OF (fields); i++)
+	{
+		if (!fields[i])
+			fields[i] = L"";
+
+		escaped[i] = _app_log_escape_field (fields[i]);
+
+		if (escaped[i])
+			fields[i] = escaped[i]->buffer;
+	}
+
 	buffer = _r_format_string (
 		SZ_LOG_BODY,
-		_r_obj_getstringordefault (date_string, _r_locale_getstring (IDS_STATUS_EMPTY)),
-		_r_obj_getstringordefault (ptr_log->username, _r_locale_getstring (IDS_STATUS_EMPTY)),
-		_r_obj_getstringordefault (path, _r_locale_getstring (IDS_STATUS_EMPTY)),
-		_r_obj_getstringordefault (ptr_log->local_addr_str, _r_locale_getstring (IDS_STATUS_EMPTY)),
-		_r_obj_getstringordefault (local_port_string, L"<unknown local port>"),
-		_r_obj_getstringordefault (ptr_log->remote_addr_str, _r_locale_getstring (IDS_STATUS_EMPTY)),
-		_r_obj_getstringordefault (remote_port_string, L"<unknown remote port>"),
-		_r_obj_getstringordefault (ptr_log->protocol_str, SZ_DIRECTION_ANY),
-		_r_obj_getstringordefault (ptr_log->layer_name, L"<unknown layer>"),
-		_r_obj_getstringordefault (ptr_log->filter_name, L"<unknown filter>"),
+		fields[0],
+		fields[1],
+		fields[2],
+		fields[3],
+		fields[4],
+		fields[5],
+		fields[6],
+		fields[7],
+		fields[8],
+		fields[9],
 		ptr_log->filter_id,
-		_r_obj_getstringordefault (direction_string, L"<unknown direction>"),
+		fields[10],
 		(ptr_log->is_allow ? SZ_STATE_ALLOW : SZ_STATE_BLOCK)
 	);
 
-	if (_app_logislimitreached (current_handle))
-		_app_logclear (current_handle);
+	for (ULONG_PTR i = 0; i < RTL_NUMBER_OF (escaped); i++)
+	{
+		if (escaped[i])
+			_r_obj_dereference (escaped[i]);
+	}
 
-	_r_fs_writefile (current_handle, buffer->buffer, (ULONG)buffer->length);
+	_r_queuedlock_acquireexclusive (&log_file_lock);
+
+	if (config.hlogfile)
+	{
+		if (_app_logislimitreached (config.hlogfile))
+		{
+			_r_fs_clearfile (config.hlogfile);
+			_app_loginitfile (config.hlogfile);
+		}
+
+		_r_fs_writefile (config.hlogfile, buffer->buffer, (ULONG)buffer->length);
+	}
+
+	_r_queuedlock_releaseexclusive (&log_file_lock);
 
 	if (direction_string)
 		_r_obj_dereference (direction_string);
@@ -1328,7 +1439,7 @@ VOID NTAPI _app_logthread (
 	PITEM_APP ptr_app = NULL;
 	PITEM_LOG ptr_log;
 	HWND hwnd;
-	BOOLEAN is_exludeallow, is_exludeblocklist, is_exludestealth, is_logenabled, is_loguienabled, is_notexist, is_notificationenabled, is_silent = FALSE;
+	BOOLEAN is_exludeallow, is_exludeblocklist, is_exludestealth, is_logenabled, is_loguienabled, is_notexist, is_notificationenabled;
 	BOOLEAN is_autoruleapplied = FALSE;
 
 	hwnd = _r_app_gethwnd ();
@@ -1382,10 +1493,7 @@ VOID NTAPI _app_logthread (
 
 		// display notification
 		if (is_notificationenabled && !is_autoruleapplied && ptr_app && ptr_log->is_myprovider && !ptr_log->is_allow && is_exludeblocklist)
-		{
-			if (_app_getappinfo (ptr_app, INFO_IS_SILENT, &is_silent, sizeof (BOOLEAN)) && !is_silent)
-				_app_notify_addobject (hwnd, ptr_log, ptr_app);
-		}
+			_r_wnd_sendmessage (hwnd, 0, WM_NOTIFICATION, 0, (LPARAM)ptr_log);
 
 		// write log to a file
 		if (is_logenabled)
@@ -1393,7 +1501,7 @@ VOID NTAPI _app_logthread (
 
 		// only for my own provider write log to a ui
 		if (ptr_log->is_myprovider && is_loguienabled)
-			_app_logwrite_ui (hwnd, ptr_log);
+			_r_wnd_sendmessage (hwnd, 0, WM_LOG_ENTRY, 0, (LPARAM)ptr_log);
 	}
 
 	if (ptr_app)

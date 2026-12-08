@@ -171,13 +171,9 @@ NTSTATUS _app_db_savetofile (
 	_In_ PR_STRING path,
 	_In_ ENUM_VERSION_XML version,
 	_In_ ENUM_TYPE_XML type,
-	_In_ LONG64 timestamp
-);
-
-_Success_ (NT_SUCCESS (return))
-NTSTATUS _app_db_save_streamtofile (
-	_Inout_ PDB_INFORMATION db_info,
-	_In_ PR_STRING path
+	_In_ LONG64 timestamp,
+	_In_opt_ PR_STRING backup_path,
+	_Out_ PNTSTATUS backup_status
 );
 
 VOID _app_db_save_app (

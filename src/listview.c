@@ -640,35 +640,30 @@ VOID _app_listview_refreshgroups (
 
 	for (INT i = 0; i < total_count; i++)
 	{
-		if (listview_id == IDC_RULE_APPS_ID || listview_id == IDC_APP_RULES_ID)
-		{
-			if (_r_listview_isitemchecked (hwnd, listview_id, i))
-				group1_count = group2_count = group3_count += 1;
-		}
-		else
-		{
-			group_id = _r_listview_getitemgroup (hwnd, listview_id, i);
+		if ((listview_id == IDC_RULE_APPS_ID || listview_id == IDC_APP_RULES_ID) && !_r_listview_isitemchecked (hwnd, listview_id, i))
+			continue;
 
-			if (group_id == 4)
-			{
-				group5_count += 1;
-			}
-			else if (group_id == 3)
-			{
-				group4_count += 1;
-			}
-			else if (group_id == 2)
-			{
-				group3_count += 1;
-			}
-			else if (group_id == 1)
-			{
-				group2_count += 1;
-			}
-			else if (group_id == 0)
-			{
-				group1_count += 1;
-			}
+		group_id = _r_listview_getitemgroup (hwnd, listview_id, i);
+
+		if (group_id == 4)
+		{
+			group5_count += 1;
+		}
+		else if (group_id == 3)
+		{
+			group4_count += 1;
+		}
+		else if (group_id == 2)
+		{
+			group3_count += 1;
+		}
+		else if (group_id == 1)
+		{
+			group2_count += 1;
+		}
+		else if (group_id == 0)
+		{
+			group1_count += 1;
 		}
 	}
 
@@ -881,145 +876,172 @@ VOID _app_listview_setview (
 	_r_listview_setview (hwnd, listview_id, view_type);
 }
 
-INT CALLBACK _app_listview_compare_callback (
+typedef struct _LISTVIEW_SORT_CONTEXT
+{
+	HWND hwnd;
+	INT listview_id;
+	LONG column_id;
+	BOOLEAN has_checkboxes;
+	BOOLEAN is_descending;
+} LISTVIEW_SORT_CONTEXT, *PLISTVIEW_SORT_CONTEXT;
+
+static PR_STRING _app_listview_getsorttext (
+	_In_ PLISTVIEW_SORT_CONTEXT context,
+	_In_ INT item_id
+)
+{
+	LVITEMW item = {0};
+	PR_STRING string = NULL;
+
+	item.mask = LVIF_TEXT;
+	item.iItem = item_id;
+	item.iSubItem = context->column_id;
+
+	for (INT capacity = 0x200; capacity <= 0x10000; capacity *= 2)
+	{
+		_r_obj_movereference ((PVOID_PTR)&string, _r_obj_createstring_ex (NULL, (ULONG_PTR)(capacity - 1) * sizeof (WCHAR)));
+
+		item.pszText = string->buffer;
+		item.cchTextMax = capacity;
+
+		if (!_r_wnd_sendmessage (context->hwnd, context->listview_id, LVM_GETITEM, 0, (LPARAM)&item) || item.pszText == LPSTR_TEXTCALLBACK)
+		{
+			_r_obj_clearreference ((PVOID_PTR)&string);
+			return NULL;
+		}
+
+		if (item.pszText != string->buffer)
+		{
+			_r_obj_movereference ((PVOID_PTR)&string, item.pszText ? _r_obj_createstring (item.pszText) : NULL);
+			break;
+		}
+
+		_r_str_trimtonullterminator (&string->sr);
+
+		if (string->length < (ULONG_PTR)(capacity - 1) * sizeof (WCHAR))
+			break;
+	}
+
+	return string;
+}
+
+static INT CALLBACK _app_listview_compare_callback (
 	_In_ LPARAM lparam1,
 	_In_ LPARAM lparam2,
 	_In_ LPARAM lparam
 )
 {
+	LVITEMW item1 = {0}, item2 = {0};
+	PLISTVIEW_SORT_CONTEXT sort_context = (PLISTVIEW_SORT_CONTEXT)lparam;
 	PR_STRING item_text_1, item_text_2;
 	PITEM_LOG ptr_log1, ptr_log2;
 	PITEM_NETWORK ptr_network1, ptr_network2;
-	WCHAR section_name[0x80];
-	HWND hwnd;
 	LONG64 timestamp1 = 0, timestamp2 = 0;
 	LONG64 value1 = 0, value2 = 0;
 	ULONG context1, context2;
-	LONG column_id;
-	INT item_id1, item_id2, listview_id, result = 0;
-	BOOLEAN is_checked1, is_checked2, is_descend;
+	LONG column_id = sort_context->column_id;
+	INT listview_id = sort_context->listview_id, result = 0;
+	BOOLEAN is_checked1, is_checked2;
 
-	hwnd = GetParent ((HWND)lparam);
+	item1.mask = item2.mask = LVIF_PARAM | LVIF_STATE;
+	item1.stateMask = item2.stateMask = LVIS_STATEIMAGEMASK;
+	item1.iItem = (INT)(INT_PTR)lparam1;
+	item2.iItem = (INT)(INT_PTR)lparam2;
 
-	if (!hwnd)
-		return 0;
+	_r_wnd_sendmessage (sort_context->hwnd, listview_id, LVM_GETITEM, 0, (LPARAM)&item1);
+	_r_wnd_sendmessage (sort_context->hwnd, listview_id, LVM_GETITEM, 0, (LPARAM)&item2);
 
-	listview_id = GetDlgCtrlID ((HWND)lparam);
-
-	if (!listview_id)
-		return 0;
-
-	item_id1 = (INT)(INT_PTR)lparam1;
-	item_id2 = (INT)(INT_PTR)lparam2;
-
-	_r_str_printf (section_name, RTL_NUMBER_OF (section_name), L"listview\\%04" TEXT (PRIX32), listview_id);
-
-	is_descend = _r_config_getboolean (L"SortIsDescending", FALSE, section_name);
-	column_id = _r_config_getlong (L"SortColumn", 0, section_name);
-
-	if ((_r_listview_getstyle_ex (hwnd, listview_id) & LVS_EX_CHECKBOXES) != 0)
+	if (sort_context->has_checkboxes)
 	{
-		is_checked1 = _r_listview_isitemchecked (hwnd, listview_id, item_id1);
-		is_checked2 = _r_listview_isitemchecked (hwnd, listview_id, item_id2);
+		is_checked1 = (item1.state & LVIS_STATEIMAGEMASK) == INDEXTOSTATEIMAGEMASK (2);
+		is_checked2 = (item2.state & LVIS_STATEIMAGEMASK) == INDEXTOSTATEIMAGEMASK (2);
 
 		if (is_checked1 != is_checked2)
+			return is_checked1 ? -1 : 1;
+	}
+
+	context1 = item1.lParam ? (ULONG)_app_listview_getcontextcode (item1.lParam) : 0;
+	context2 = item2.lParam ? (ULONG)_app_listview_getcontextcode (item2.lParam) : 0;
+
+	// timestamp sorting
+	if ((listview_id >= IDC_APPS_PROFILE && listview_id <= IDC_APPS_UWP) && column_id == 1)
+	{
+		if (_app_getappinfobyhash (context1, INFO_TIMESTAMP, &timestamp1, sizeof (LONG64)) &&
+			_app_getappinfobyhash (context2, INFO_TIMESTAMP, &timestamp2, sizeof (LONG64)))
 		{
-			if (is_checked1 && !is_checked2)
+			if (timestamp1 < timestamp2)
 			{
-				result = is_descend ? 1 : -1;
+				result = -1;
 			}
-			else if (!is_checked1 && is_checked2)
+			else if (timestamp1 > timestamp2)
 			{
-				result = is_descend ? -1 : 1;
+				result = 1;
 			}
 		}
 	}
-
-	context1 = (ULONG)_app_listview_getitemcontext (hwnd, listview_id, item_id1);
-	context2 = (ULONG)_app_listview_getitemcontext (hwnd, listview_id, item_id2);
-
-	if (!result)
+	else if (listview_id == IDC_LOG && column_id == 1)
 	{
-		// timestamp sorting
-		if ((listview_id >= IDC_APPS_PROFILE && listview_id <= IDC_APPS_UWP) && column_id == 1)
+		ptr_log1 = _app_getlogitem (context1);
+		ptr_log2 = _app_getlogitem (context2);
+
+		if (ptr_log1 && ptr_log2)
 		{
-			if (_app_getappinfobyhash (context1, INFO_TIMESTAMP, &timestamp1, sizeof (LONG64)) &&
-				_app_getappinfobyhash (context2, INFO_TIMESTAMP, &timestamp2, sizeof (LONG64)))
+			if (ptr_log1->timestamp < ptr_log2->timestamp)
 			{
-				if (timestamp1 < timestamp2)
-				{
-					result = -1;
-				}
-				else if (timestamp1 > timestamp2)
-				{
-					result = 1;
-				}
+				result = -1;
+			}
+			else if (ptr_log1->timestamp > ptr_log2->timestamp)
+			{
+				result = 1;
 			}
 		}
-		else if (listview_id == IDC_LOG && column_id == 1)
-		{
-			ptr_log1 = _app_getlogitem (context1);
-			ptr_log2 = _app_getlogitem (context2);
 
-			if (ptr_log1 && ptr_log2)
+		if (ptr_log1)
+			_r_obj_dereference (ptr_log1);
+
+		if (ptr_log2)
+			_r_obj_dereference (ptr_log2);
+	}
+	else if (listview_id == IDC_NETWORK && column_id >= 9 && column_id <= 11)
+	{
+		ptr_network1 = _app_network_getitem (context1);
+		ptr_network2 = _app_network_getitem (context2);
+
+		if (ptr_network1 && ptr_network2)
+		{
+			if (column_id == 9)
 			{
-				if (ptr_log1->timestamp < ptr_log2->timestamp)
-				{
-					result = -1;
-				}
-				else if (ptr_log1->timestamp > ptr_log2->timestamp)
-				{
-					result = 1;
-				}
+				value1 = _InterlockedCompareExchange64 (&ptr_network1->download_speed, 0, 0);
+				value2 = _InterlockedCompareExchange64 (&ptr_network2->download_speed, 0, 0);
+			}
+			else if (column_id == 10)
+			{
+				value1 = _InterlockedCompareExchange64 (&ptr_network1->upload_speed, 0, 0);
+				value2 = _InterlockedCompareExchange64 (&ptr_network2->upload_speed, 0, 0);
+			}
+			else
+			{
+				value1 = _InterlockedCompareExchange64 (&ptr_network1->download_total, 0, 0) + _InterlockedCompareExchange64 (&ptr_network1->upload_total, 0, 0);
+				value2 = _InterlockedCompareExchange64 (&ptr_network2->download_total, 0, 0) + _InterlockedCompareExchange64 (&ptr_network2->upload_total, 0, 0);
 			}
 
-			if (ptr_log1)
-				_r_obj_dereference (ptr_log1);
-
-			if (ptr_log2)
-				_r_obj_dereference (ptr_log2);
+			if (value1 < value2)
+				result = -1;
+			else if (value1 > value2)
+				result = 1;
 		}
-		else if (listview_id == IDC_NETWORK && column_id >= 9 && column_id <= 11)
-		{
-			ptr_network1 = _app_network_getitem (context1);
-			ptr_network2 = _app_network_getitem (context2);
 
-			if (ptr_network1 && ptr_network2)
-			{
-				if (column_id == 9)
-				{
-					value1 = _InterlockedCompareExchange64 (&ptr_network1->download_speed, 0, 0);
-					value2 = _InterlockedCompareExchange64 (&ptr_network2->download_speed, 0, 0);
-				}
-				else if (column_id == 10)
-				{
-					value1 = _InterlockedCompareExchange64 (&ptr_network1->upload_speed, 0, 0);
-					value2 = _InterlockedCompareExchange64 (&ptr_network2->upload_speed, 0, 0);
-				}
-				else
-				{
-					value1 = _InterlockedCompareExchange64 (&ptr_network1->download_total, 0, 0) + _InterlockedCompareExchange64 (&ptr_network1->upload_total, 0, 0);
-					value2 = _InterlockedCompareExchange64 (&ptr_network2->download_total, 0, 0) + _InterlockedCompareExchange64 (&ptr_network2->upload_total, 0, 0);
-				}
+		if (ptr_network1)
+			_r_obj_dereference (ptr_network1);
 
-				if (value1 < value2)
-					result = -1;
-				else if (value1 > value2)
-					result = 1;
-			}
-
-			if (ptr_network1)
-				_r_obj_dereference (ptr_network1);
-
-			if (ptr_network2)
-				_r_obj_dereference (ptr_network2);
-		}
+		if (ptr_network2)
+			_r_obj_dereference (ptr_network2);
 	}
 
 	if (!result)
 	{
-		item_text_1 = _r_listview_getitemtext (hwnd, listview_id, item_id1, column_id);
-		item_text_2 = _r_listview_getitemtext (hwnd, listview_id, item_id2, column_id);
+		item_text_1 = _app_listview_getsorttext (sort_context, item1.iItem);
+		item_text_2 = _app_listview_getsorttext (sort_context, item2.iItem);
 
 		if (item_text_1 && item_text_2)
 			result = _r_str_compare_logical (item_text_1->buffer, item_text_2->buffer);
@@ -1031,7 +1053,7 @@ INT CALLBACK _app_listview_compare_callback (
 			_r_obj_dereference (item_text_2);
 	}
 
-	return is_descend ? -result : result;
+	return sort_context->is_descending ? -result : result;
 }
 
 VOID _app_listview_sort (
@@ -1041,6 +1063,7 @@ VOID _app_listview_sort (
 	_In_ BOOLEAN is_notifycode
 )
 {
+	LISTVIEW_SORT_CONTEXT context;
 	WCHAR config_name[0x80];
 	HWND hlistview;
 	INT column_count;
@@ -1083,5 +1106,11 @@ VOID _app_listview_sort (
 
 	_r_listview_setcolumnsortindex (hwnd, listview_id, column_id, is_descend ? -1 : 1);
 
-	_r_listview_sort (hwnd, listview_id, &_app_listview_compare_callback, (WPARAM)hlistview);
+	context.hwnd = hwnd;
+	context.listview_id = listview_id;
+	context.column_id = column_id;
+	context.has_checkboxes = !!(_r_listview_getstyle_ex (hwnd, listview_id) & LVS_EX_CHECKBOXES);
+	context.is_descending = is_descend;
+
+	_r_listview_sort (hwnd, listview_id, &_app_listview_compare_callback, (WPARAM)&context);
 }

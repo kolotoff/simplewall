@@ -461,14 +461,14 @@ VOID _app_generate_rulescontrol (
 
 				_r_queuedlock_acquireshared (&lock_rules);
 
-				for (i = 0; i < _r_obj_getlistsize (rules_list) && limit_count; i++)
+				for (i = 0; i < _r_obj_getlistsize (rules_list) && i <= IDX_RULES_SPECIAL_END - IDX_RULES_SPECIAL && limit_count; i++)
 				{
 					ptr_rule = (PITEM_RULE)_r_obj_getlistitem (rules_list, i);
 
 					if (!ptr_rule || ptr_rule->type != DATA_RULE_USER)
 						continue;
 
-					is_global = (ptr_rule->is_enabled && _r_obj_isempty (ptr_rule->apps));
+					is_global = ptr_rule->is_enabled && !ptr_rule->is_fordriver && !ptr_rule->is_forservice && _r_obj_isempty (ptr_rule->apps);
 					is_enabled = is_global || (ptr_rule->is_enabled && (_r_obj_findhashtable (ptr_rule->apps, app_hash)));
 
 					if ((type == 0 && (!ptr_rule->is_readonly || is_global)) || (type == 1 && (ptr_rule->is_readonly || is_global)))
@@ -494,14 +494,14 @@ VOID _app_generate_rulescontrol (
 				_r_menu_addseparator (hsubmenu);
 		}
 
-		if (ptr_log)
-		{
-			_r_menu_addseparator (hsubmenu);
+	}
 
-			_r_str_printf (buffer, RTL_NUMBER_OF (buffer), _r_locale_getstring (IDS_RULE_APPLY_2), _r_obj_getstring (ptr_log->remote_addr_str));
+	if (ptr_log && ptr_log->remote_addr_str)
+	{
+		_r_menu_addseparator (hsubmenu);
 
-			_r_menu_additem (hsubmenu, (ULONG)(IDX_RULES_SPECIAL + i) + 1, buffer);
-		}
+		_r_str_printf (buffer, RTL_NUMBER_OF (buffer), _r_locale_getstring (IDS_RULE_APPLY_2), ptr_log->remote_addr_str->buffer);
+		_r_menu_additem (hsubmenu, IDM_NOTIFY_ALLOW_REMOTE, buffer);
 	}
 
 	_r_str_printf (buffer, RTL_NUMBER_OF (buffer), L"%s...", _r_locale_getstring (IDS_OPENRULESEDITOR));
@@ -1871,7 +1871,6 @@ VOID _app_command_logshow (
 )
 {
 	PR_STRING cmdline, log_path, viewer_path;
-	HANDLE current_handle;
 	INT item_count;
 	NTSTATUS status;
 
@@ -1904,10 +1903,7 @@ VOID _app_command_logshow (
 			return;
 		}
 
-		current_handle = (HANDLE)_InterlockedCompareExchangePointer ((volatile PVOID_PTR)&config.hlogfile, NULL, NULL);
-
-		if (current_handle)
-			_r_fs_flushfile (current_handle);
+		_app_logflush ();
 
 		cmdline = _r_obj_concatstrings (
 			5,
@@ -1933,20 +1929,9 @@ VOID _app_command_logclear (
 	_In_ HWND hwnd
 )
 {
-	HANDLE current_handle;
-	PR_STRING log_path;
-	LONG64 file_size;
 	BOOLEAN is_valid;
 
-	log_path = _app_getlogpath ();
-
-	current_handle = _InterlockedCompareExchangePointer (&config.hlogfile, NULL, NULL);
-
-	if (current_handle)
-		_r_fs_getsize (NULL, current_handle, &file_size);
-
-	is_valid = (current_handle && file_size > 2) || (log_path && _r_fs_isexists (&log_path->sr));
-
+	is_valid = _app_loghasfile ();
 	if (!is_valid)
 	{
 		_r_queuedlock_acquireshared (&lock_loglist);
@@ -1954,17 +1939,11 @@ VOID _app_command_logclear (
 		_r_queuedlock_releaseshared (&lock_loglist);
 	}
 
-	if (is_valid)
+	if (is_valid && _r_show_confirmmessage (hwnd, _r_locale_getstring (IDS_QUESTION), NULL, L"ConfirmLogClear", FALSE))
 	{
-		if (_r_show_confirmmessage (hwnd, _r_locale_getstring (IDS_QUESTION), NULL, L"ConfirmLogClear", FALSE))
-		{
-			_app_logclear (current_handle);
-			_app_logclear_ui (hwnd);
-		}
+		_app_logclear ();
+		_app_logclear_ui (hwnd);
 	}
-
-	if (log_path)
-		_r_obj_dereference (log_path);
 }
 
 VOID _app_command_logerrshow (
@@ -2203,7 +2182,6 @@ VOID _app_command_delete (
 	R_STRINGBUILDER sb;
 	PITEM_NETWORK ptr_network;
 	PR_HASHTABLE apps_checker;
-	PR_ARRAY guids = NULL;
 	MIB_TCPROW tcprow;
 	PR_STRING string;
 	PITEM_APP ptr_app;
@@ -2278,8 +2256,6 @@ VOID _app_command_delete (
 		_r_obj_deletestringbuilder (&sb);
 	}
 
-	guids = _r_obj_createarray (sizeof (GUID), 0x10, NULL);
-
 	for (INT i = item_count - 1; i != INT_ERROR; i--)
 	{
 		if (!_r_listview_isitemselected (hwnd, tab_context->listview_id, i))
@@ -2293,19 +2269,14 @@ VOID _app_command_delete (
 			if (!ptr_app)
 				continue;
 
-			if (!ptr_app->is_undeletable) // skip "undeletable" apps
+			if (!ptr_app->is_undeletable && (!_wfp_isfiltersinstalled () || _wfp_destroyfilters_array (_wfp_getenginehandle (), ptr_app->guids, DBG_ARG)))
 			{
-				if (!_r_obj_isempty (ptr_app->guids))
-					_r_obj_addarrayitems (guids, ptr_app->guids->items, ptr_app->guids->count);
-
 				_r_listview_deleteitem (hwnd, tab_context->listview_id, i);
 
 				_app_notify_freeobject (NULL, ptr_app);
 				_app_timer_reset (hwnd, ptr_app, FALSE);
 
-				_r_queuedlock_acquireexclusive (&lock_apps);
 				_app_freeapplication (hwnd, hash_code);
-				_r_queuedlock_releaseexclusive (&lock_apps);
 			}
 
 			_r_obj_dereference (ptr_app);
@@ -2318,12 +2289,9 @@ VOID _app_command_delete (
 			if (!ptr_rule)
 				continue;
 
-			if (!ptr_rule->is_readonly) // skip "read-only" rules
+			if (!ptr_rule->is_readonly && (!_wfp_isfiltersinstalled () || _wfp_destroyfilters_array (_wfp_getenginehandle (), ptr_rule->guids, DBG_ARG)))
 			{
 				apps_checker = _r_obj_createhashtable (sizeof (SHORT), 0x10, NULL);
-
-				if (!_r_obj_isempty (ptr_rule->guids))
-					_r_obj_addarrayitems (guids, ptr_rule->guids->items, ptr_rule->guids->count);
 
 				enum_key = 0;
 
@@ -2334,7 +2302,6 @@ VOID _app_command_delete (
 
 				_r_listview_deleteitem (hwnd, tab_context->listview_id, i);
 
-				_r_obj_reference (ptr_rule); // required to dereference later
 
 				_r_queuedlock_acquireexclusive (&lock_rules);
 				_r_obj_setlistitem (rules_list, rule_idx, NULL);
@@ -2382,15 +2349,8 @@ VOID _app_command_delete (
 		}
 	}
 
-	if (!_r_obj_isempty (guids) && _wfp_isfiltersinstalled ())
-		_wfp_destroyfilters_array (_wfp_getenginehandle (), guids, DBG_ARG);
-
 	_app_listview_updateby_id (hwnd, tab_context->listview_id, 0);
-
 	_app_profile_save (hwnd);
-
-	if (guids)
-		_r_obj_dereference (guids);
 }
 
 VOID _app_command_disable (
@@ -2793,41 +2753,31 @@ VOID _app_command_purgeunused (
 {
 	R_STRINGBUILDER sb;
 	PITEM_APP ptr_app = NULL;
-	PR_STRING string = NULL;
+	PR_STRING string;
 	PR_LIST apps_list;
-	PR_ARRAY guids;
 	ULONG_PTR enum_key = 0;
-	ULONG hash_code;
-	INT i = 1;
+	INT item_number = 1;
 
-	apps_list = _r_obj_createlist (0x10, NULL);
-	guids = _r_obj_createarray (sizeof (GUID), 0x10, NULL);
-
+	apps_list = _r_obj_createlist (0x10, &_r_obj_dereference);
 	_r_obj_initializestringbuilder (&sb, 0);
 
 	_r_queuedlock_acquireshared (&lock_apps);
 
-	while (_r_obj_enumhashtablepointer (apps_table, (PVOID_PTR)&ptr_app, &hash_code, &enum_key))
+	while (_r_obj_enumhashtablepointer (apps_table, (PVOID_PTR)&ptr_app, NULL, &enum_key))
 	{
 		if (!_app_isappunused (ptr_app) || ptr_app->type == DATA_APP_SERVICE || ptr_app->type == DATA_APP_UWP)
 			continue;
 
-		if (!_r_obj_isempty (ptr_app->guids))
-			_r_obj_addarrayitems (guids, ptr_app->guids->items, ptr_app->guids->count);
-
-		_r_obj_addlistitem (apps_list, ptr_app, NULL);
+		_r_obj_addlistitem (apps_list, _r_obj_reference (ptr_app), NULL);
 
 		string = _app_getapppath (ptr_app);
-
 		if (string)
 		{
-			_r_obj_appendstringbuilderformat (&sb, L"%d. ", i);
+			_r_obj_appendstringbuilderformat (&sb, L"%d. ", item_number);
 			_r_obj_appendstringbuilder2 (&sb, &string->sr);
 			_r_obj_appendstringbuilder (&sb, SZ_CRLF);
-
 			_r_obj_dereference (string);
-
-			i += 1;
+			item_number += 1;
 		}
 	}
 
@@ -2836,44 +2786,37 @@ VOID _app_command_purgeunused (
 	if (_r_obj_getlistsize (apps_list))
 	{
 		string = _r_obj_finalstringbuilder (&sb);
-
 		_r_str_trimstring2 (&string->sr, SZ_CRLF, PR_TRIM_END_ONLY);
-
 		if (_r_show_confirmmessage (hwnd, _r_locale_getstring (IDS_PURGE_UNUSED), string->buffer, L"ConfirmUnused", FALSE))
 		{
-			//_r_queuedlock_acquireexclusive (&lock_apps);
-
 			for (ULONG_PTR i = 0; i < _r_obj_getlistsize (apps_list); i++)
 			{
-				ptr_app = (PITEM_APP)_r_obj_getlistitem (apps_list, i);
+				PITEM_APP current_app;
 
-				if (!ptr_app)
+				ptr_app = (PITEM_APP)_r_obj_getlistitem (apps_list, i);
+				current_app = _app_getappitem (ptr_app->app_hash);
+				if (!current_app)
 					continue;
 
-				hash_code = ptr_app->app_hash;
+				if (current_app == ptr_app && _app_isappunused (ptr_app) &&
+					(!_wfp_isfiltersinstalled () || _wfp_destroyfilters_array (_wfp_getenginehandle (), ptr_app->guids, DBG_ARG)))
+				{
+					_app_deleteappitem (hwnd, ptr_app->type, ptr_app->app_hash);
+					_app_notify_freeobject (NULL, ptr_app);
+					_app_timer_reset (NULL, ptr_app, FALSE);
+					_app_freeapplication (hwnd, ptr_app->app_hash);
+				}
 
-				_app_deleteappitem (hwnd, ptr_app->type, hash_code);
-				_app_notify_freeobject (NULL, ptr_app);
-				_app_timer_reset (NULL, ptr_app, FALSE);
-
-				_app_freeapplication (hwnd, hash_code);
+				_r_obj_dereference (current_app);
 			}
 
-			//_r_queuedlock_releaseexclusive (&lock_apps);
-
-			if (!_r_obj_isempty2 (guids) && _wfp_isfiltersinstalled ())
-				_wfp_destroyfilters_array (_wfp_getenginehandle (), guids, DBG_ARG);
-
 			_app_listview_updateby_id (hwnd, DATA_LISTVIEW_CURRENT, PR_UPDATE_TYPE | PR_UPDATE_FORCE);
-
 			_app_profile_save (hwnd);
 		}
 	}
 
 	_r_obj_deletestringbuilder (&sb);
-
 	_r_obj_dereference (apps_list);
-	_r_obj_dereference (guids);
 }
 
 VOID _app_command_purgetimers (
@@ -2890,7 +2833,7 @@ VOID _app_command_purgetimers (
 	if (!_app_istimersactive ())
 		return;
 
-	apps_list = _r_obj_createlist (0x10, NULL);
+	apps_list = _r_obj_createlist (0x10, &_r_obj_dereference);
 
 	_r_obj_initializestringbuilder (&sb, 0);
 
@@ -2900,7 +2843,7 @@ VOID _app_command_purgetimers (
 	{
 		if (_app_istimerset (ptr_app))
 		{
-			_r_obj_addlistitem (apps_list, ptr_app, NULL);
+			_r_obj_addlistitem (apps_list, _r_obj_reference (ptr_app), NULL);
 
 			path = _app_getapppath (ptr_app);
 
@@ -2940,15 +2883,19 @@ VOID _app_command_purgetimers (
 
 		if (_r_show_confirmmessage (hwnd, _r_locale_getstring (IDS_QUESTION_TIMERS), string->buffer, L"ConfirmTimers", FALSE))
 		{
-			if (_wfp_isfiltersinstalled ())
-				_wfp_createappfilters (_wfp_getenginehandle (), apps_list, DBG_ARG, FALSE);
-
 			for (ULONG_PTR i = 0; i < _r_obj_getlistsize (apps_list); i++)
 			{
-				ptr_app = (PITEM_APP)_r_obj_getlistitem (apps_list, i);
+				PITEM_APP current_app;
 
-				if (ptr_app)
+				ptr_app = (PITEM_APP)_r_obj_getlistitem (apps_list, i);
+				current_app = _app_getappitem (ptr_app->app_hash);
+				if (!current_app)
+					continue;
+
+				if (current_app == ptr_app && _app_istimerset (ptr_app))
 					_app_timer_reset (hwnd, ptr_app, TRUE);
+
+				_r_obj_dereference (current_app);
 			}
 
 			_app_listview_updateby_id (hwnd, DATA_LISTVIEW_CURRENT, PR_UPDATE_TYPE | PR_UPDATE_FORCE);

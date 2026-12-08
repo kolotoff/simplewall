@@ -181,8 +181,23 @@ PITEM_NETWORK_CONTEXT _app_network_getcontext ()
 
 VOID _app_network_stop ()
 {
-	// the original network worker lives until process exit. keep the stopped context valid for that worker; stop/join only our independent ETW consumer.
-	udp_stats_stop (_app_network_getcontext ()->udp_stats);
+	PITEM_NETWORK_CONTEXT context;
+
+	context = _app_network_getcontext ();
+
+	if (context->hthread)
+	{
+		NtSetEvent (context->hstop_event, NULL);
+		_r_sys_waitforsingleobject (context->hthread, INFINITE);
+		NtClose (context->hthread);
+		NtClose (context->hstop_event);
+
+		context->hthread = NULL;
+		context->hstop_event = NULL;
+		_InterlockedExchange (&context->is_update_pending, FALSE);
+
+		_app_network_uninitialize (context);
+	}
 }
 
 VOID _app_network_initialize (
@@ -191,41 +206,40 @@ VOID _app_network_initialize (
 {
 	PITEM_NETWORK_CONTEXT network_context;
 	R_ENVIRONMENT environment;
-	ULONG status;
-
-	if (!_r_config_getboolean (L"IsNetworkMonitorEnabled", TRUE, NULL))
-		return;
+	NTSTATUS status;
 
 	network_context = _app_network_getcontext ();
 
-	if (!network_context) // USELESS!
+	if (network_context->hthread)
 		return;
 
 	network_context->hwnd = hwnd;
 
-	// opt-in: sockets created before capture cannot be mapped by AFD events
-	if (_r_config_getboolean (L"IsUdpTrafficEnabled", FALSE, NULL))
+	// This setting requires a restart. Connections monitoring can be toggled live.
+	network_context->is_udp_requested = _r_config_getboolean (L"IsUdpTrafficEnabled", FALSE, NULL);
+
+	status = NtCreateEvent (&network_context->hstop_event, EVENT_ALL_ACCESS, NULL, NotificationEvent, FALSE);
+
+	if (!NT_SUCCESS (status))
 	{
-		network_context->udp_stats = udp_stats_create ();
-
-		status = udp_stats_start (network_context->udp_stats);
-
-		if (status != STATUS_SUCCESS && status != STATUS_ALREADY_INITIALIZED)
-			_r_log (LOG_LEVEL_WARNING, NULL, L"udp_stats_start", NULL, status);
+		_r_log (LOG_LEVEL_WARNING, NULL, L"NtCreateEvent", L"NetworkMonitor", status);
+		return;
 	}
-
-	_r_queuedlock_acquireexclusive (&network_context->lock_network);
-	_r_obj_clearhashtable (network_context->network_ptr);
-	_r_queuedlock_releaseexclusive (&network_context->lock_network);
-
-	_r_queuedlock_acquireexclusive (&network_context->lock_checker);
-	_r_obj_clearhashtable (network_context->checker_ptr);
-	_r_queuedlock_releaseexclusive (&network_context->lock_checker);
 
 	// create network monitor thread
 	_r_sys_setenvironment (&environment, THREAD_PRIORITY_ABOVE_NORMAL, IoPriorityNormal, MEMORY_PRIORITY_NORMAL);
 
-	_r_sys_createthread (NULL, NtCurrentProcess (), &_app_network_threadproc, network_context, &environment, L"NetworkMonitor");
+	status = _r_sys_createthread (&network_context->hthread, NtCurrentProcess (), &_app_network_threadproc, network_context, &environment, L"NetworkMonitor");
+
+	if (!NT_SUCCESS (status))
+	{
+		_r_log (LOG_LEVEL_WARNING, NULL, L"_r_sys_createthread", L"NetworkMonitor", status);
+		NtClose (network_context->hstop_event);
+		network_context->hstop_event = NULL;
+		return;
+	}
+
+	NtResumeThread (network_context->hthread, NULL);
 }
 
 VOID _app_network_uninitialize (
@@ -236,9 +250,7 @@ VOID _app_network_uninitialize (
 	_r_obj_clearhashtable (context->network_ptr);
 	_r_queuedlock_releaseexclusive (&context->lock_network);
 
-	_r_queuedlock_acquireexclusive (&context->lock_checker);
 	_r_obj_clearhashtable (context->checker_ptr);
-	_r_queuedlock_releaseexclusive (&context->lock_checker);
 }
 
 FORCEINLINE BOOLEAN _app_network_iswaitingconnection (
@@ -247,6 +259,34 @@ FORCEINLINE BOOLEAN _app_network_iswaitingconnection (
 {
 	if (pid == PROC_WAITING_PID && !_r_config_getboolean (L"IsNetworkShowWaitConnections", TRUE, NULL))
 		return TRUE;
+
+	return FALSE;
+}
+
+static BOOLEAN _app_network_querytable (
+	_Inout_ PVOID_PTR buffer,
+	_Inout_ PULONG capacity,
+	_In_ ADDRESS_FAMILY af,
+	_In_ UINT8 protocol
+)
+{
+	ULONG status, size;
+
+	for (ULONG attempt = 0; attempt < 4; attempt++)
+	{
+		size = *capacity;
+
+		if (protocol == IPPROTO_TCP)
+			status = GetExtendedTcpTable (*buffer, &size, FALSE, af, TCP_TABLE_OWNER_MODULE_ALL, 0);
+		else
+			status = GetExtendedUdpTable (*buffer, &size, FALSE, af, UDP_TABLE_OWNER_MODULE, 0);
+
+		if (status != ERROR_INSUFFICIENT_BUFFER || size <= *capacity)
+			return status == NO_ERROR;
+
+		*buffer = *buffer ? _r_mem_reallocate (*buffer, size) : _r_mem_allocate (size);
+		*capacity = size;
+	}
 
 	return FALSE;
 }
@@ -261,347 +301,285 @@ VOID _app_network_generatetable (
 	PMIB_UDPTABLE_OWNER_MODULE udp4_table;
 	IN_ADDR local_addr, remote_addr;
 	PITEM_NETWORK ptr_network;
-	PVOID buffer;
-	ULONG allocated_size, network_hash, required_size = 0;
-	BOOL udp4_complete = FALSE, udp6_complete = FALSE;
-	ULONG status;
+	PVOID buffer = NULL;
+	ULONG allocated_size = 0, network_hash;
 
 	udp_stats_poll (network_context->udp_stats);
 	udp_stats_begin_refresh (network_context->udp_stats);
 
-	_r_queuedlock_acquireexclusive (&network_context->lock_checker);
 	_r_obj_clearhashtable (network_context->checker_ptr);
-	_r_queuedlock_releaseexclusive (&network_context->lock_checker);
 
 	// TCP IPv4
-	GetExtendedTcpTable (NULL, &required_size, FALSE, AF_INET, TCP_TABLE_OWNER_MODULE_ALL, 0);
+	network_context->tcp4_complete = _app_network_querytable (&buffer, &allocated_size, AF_INET, IPPROTO_TCP);
 
-	allocated_size = required_size;
-	buffer = _r_mem_allocate (allocated_size);
-
-	if (required_size)
+	if (network_context->tcp4_complete)
 	{
 		tcp4_table = (PMIB_TCPTABLE_OWNER_MODULE)buffer;
-		status = GetExtendedTcpTable (tcp4_table, &required_size, FALSE, AF_INET, TCP_TABLE_OWNER_MODULE_ALL, 0);
 
-		if (status == NO_ERROR)
+		for (ULONG i = 0; i < tcp4_table->dwNumEntries; i++)
 		{
-			for (ULONG i = 0; i < tcp4_table->dwNumEntries; i++)
+			if (_app_network_iswaitingconnection (tcp4_table->table[i].dwOwningPid))
+				continue;
+
+			RtlZeroMemory (&remote_addr, sizeof (IN_ADDR));
+			RtlZeroMemory (&local_addr, sizeof (IN_ADDR));
+
+			remote_addr.S_un.S_addr = tcp4_table->table[i].dwRemoteAddr;
+			local_addr.S_un.S_addr = tcp4_table->table[i].dwLocalAddr;
+
+			network_hash = _app_network_gethash (
+				AF_INET,
+				tcp4_table->table[i].dwOwningPid,
+				&remote_addr,
+				tcp4_table->table[i].dwRemotePort,
+				0,
+				&local_addr,
+				tcp4_table->table[i].dwLocalPort,
+				0,
+				IPPROTO_TCP,
+				tcp4_table->table[i].dwState
+			);
+
+			ptr_network = _app_network_getitem (network_hash);
+
+			if (ptr_network)
 			{
-				if (_app_network_iswaitingconnection (tcp4_table->table[i].dwOwningPid))
-					continue;
-
-				RtlZeroMemory (&remote_addr, sizeof (IN_ADDR));
-				RtlZeroMemory (&local_addr, sizeof (IN_ADDR));
-
-				remote_addr.S_un.S_addr = tcp4_table->table[i].dwRemoteAddr;
-				local_addr.S_un.S_addr = tcp4_table->table[i].dwLocalAddr;
-
-				network_hash = _app_network_gethash (
-					AF_INET,
-					tcp4_table->table[i].dwOwningPid,
-					&remote_addr,
-					tcp4_table->table[i].dwRemotePort,
-					&local_addr,
-					tcp4_table->table[i].dwLocalPort,
-					IPPROTO_TCP,
-					tcp4_table->table[i].dwState
-				);
-
-				ptr_network = _app_network_getitem (network_hash);
-
-				if (ptr_network)
-				{
-					_app_network_update_tcp4_stats (ptr_network, &tcp4_table->table[i]);
-
-					_r_queuedlock_acquireexclusive (&network_context->lock_checker);
-					_r_obj_addhashtablepointer (network_context->checker_ptr, network_hash, NULL);
-					_r_queuedlock_releaseexclusive (&network_context->lock_checker);
-
-					_r_obj_dereference (ptr_network);
-
-					continue;
-				}
-
-				ptr_network = (PITEM_NETWORK)_r_obj_allocate (sizeof (ITEM_NETWORK), &_app_dereferencenetwork);
-
-				if (!_app_network_getpath (ptr_network, tcp4_table->table[i].dwOwningPid, tcp4_table->table[i].OwningModuleInfo))
-				{
-					_r_obj_dereference (ptr_network);
-
-					continue;
-				}
-
-				ptr_network->af = AF_INET;
-				ptr_network->protocol = IPPROTO_TCP;
-				ptr_network->protocol_str = _r_obj_createstring (_app_db_getprotoname (ptr_network->protocol, ptr_network->af, L"<unknown protocol>"));
-
-				ptr_network->remote_addr.S_un.S_addr = tcp4_table->table[i].dwRemoteAddr;
-				ptr_network->remote_port = _r_byteswap_ushort ((USHORT)tcp4_table->table[i].dwRemotePort);
-				ptr_network->local_addr.S_un.S_addr = tcp4_table->table[i].dwLocalAddr;
-				ptr_network->local_port = _r_byteswap_ushort ((USHORT)tcp4_table->table[i].dwLocalPort);
-
-				ptr_network->state = tcp4_table->table[i].dwState;
-
 				_app_network_update_tcp4_stats (ptr_network, &tcp4_table->table[i]);
 
-				if (tcp4_table->table[i].dwState == MIB_TCP_STATE_ESTAB)
-				{
-					if (_app_network_isvalidconnection (ptr_network->af, &ptr_network->remote_addr) || _app_network_isvalidconnection (ptr_network->af, &ptr_network->local_addr))
-						ptr_network->is_connection = TRUE;
-				}
+				_r_obj_addhashtablepointer (network_context->checker_ptr, network_hash, NULL);
 
-				_r_queuedlock_acquireexclusive (&network_context->lock_network);
-				_r_obj_addhashtablepointer (network_context->network_ptr, network_hash, ptr_network);
-				_r_queuedlock_releaseexclusive (&network_context->lock_network);
+				_r_obj_dereference (ptr_network);
 
-				_r_queuedlock_acquireexclusive (&network_context->lock_checker);
-				_r_obj_addhashtablepointer (network_context->checker_ptr, network_hash, _r_obj_reference (ptr_network->path));
-				_r_queuedlock_releaseexclusive (&network_context->lock_checker);
+				continue;
 			}
+
+			ptr_network = (PITEM_NETWORK)_r_obj_allocate (sizeof (ITEM_NETWORK), &_app_dereferencenetwork);
+
+			if (!_app_network_getpath (ptr_network, tcp4_table->table[i].dwOwningPid, tcp4_table->table[i].OwningModuleInfo))
+			{
+				_r_obj_dereference (ptr_network);
+
+				continue;
+			}
+
+			ptr_network->af = AF_INET;
+			ptr_network->protocol = IPPROTO_TCP;
+			ptr_network->protocol_str = _r_obj_createstring (_app_db_getprotoname (ptr_network->protocol, ptr_network->af, L"<unknown protocol>"));
+
+			ptr_network->remote_addr.S_un.S_addr = tcp4_table->table[i].dwRemoteAddr;
+			ptr_network->remote_port = _r_byteswap_ushort ((USHORT)tcp4_table->table[i].dwRemotePort);
+			ptr_network->local_addr.S_un.S_addr = tcp4_table->table[i].dwLocalAddr;
+			ptr_network->local_port = _r_byteswap_ushort ((USHORT)tcp4_table->table[i].dwLocalPort);
+
+			ptr_network->state = tcp4_table->table[i].dwState;
+
+			_app_network_update_tcp4_stats (ptr_network, &tcp4_table->table[i]);
+
+			if (tcp4_table->table[i].dwState == MIB_TCP_STATE_ESTAB)
+			{
+				if (_app_network_isvalidconnection (ptr_network->af, &ptr_network->remote_addr) || _app_network_isvalidconnection (ptr_network->af, &ptr_network->local_addr))
+					ptr_network->is_connection = TRUE;
+			}
+
+			_r_queuedlock_acquireexclusive (&network_context->lock_network);
+			_r_obj_addhashtablepointer (network_context->network_ptr, network_hash, ptr_network);
+			_r_queuedlock_releaseexclusive (&network_context->lock_network);
+
+			_r_obj_addhashtablepointer (network_context->checker_ptr, network_hash, _r_obj_reference (ptr_network));
 		}
 	}
 
 	// TCP IPv6
-	required_size = 0;
-	GetExtendedTcpTable (NULL, &required_size, FALSE, AF_INET6, TCP_TABLE_OWNER_MODULE_ALL, 0);
+	network_context->tcp6_complete = _app_network_querytable (&buffer, &allocated_size, AF_INET6, IPPROTO_TCP);
 
-	if (required_size)
+	if (network_context->tcp6_complete)
 	{
-		if (allocated_size < required_size)
-		{
-			buffer = _r_mem_reallocate (buffer, required_size);
-
-			allocated_size = required_size;
-		}
-
 		tcp6_table = (PMIB_TCP6TABLE_OWNER_MODULE)buffer;
-		status = GetExtendedTcpTable (tcp6_table, &required_size, FALSE, AF_INET6, TCP_TABLE_OWNER_MODULE_ALL, 0);
 
-		if (status == NO_ERROR)
+		for (ULONG i = 0; i < tcp6_table->dwNumEntries; i++)
 		{
-			for (ULONG i = 0; i < tcp6_table->dwNumEntries; i++)
+			if (_app_network_iswaitingconnection (tcp6_table->table[i].dwOwningPid))
+				continue;
+
+			network_hash = _app_network_gethash (
+				AF_INET6,
+				tcp6_table->table[i].dwOwningPid,
+				tcp6_table->table[i].ucRemoteAddr,
+				tcp6_table->table[i].dwRemotePort,
+				tcp6_table->table[i].dwRemoteScopeId,
+				tcp6_table->table[i].ucLocalAddr,
+				tcp6_table->table[i].dwLocalPort,
+				tcp6_table->table[i].dwLocalScopeId,
+				IPPROTO_TCP,
+				tcp6_table->table[i].dwState
+			);
+
+			ptr_network = _app_network_getitem (network_hash);
+
+			if (ptr_network)
 			{
-				if (_app_network_iswaitingconnection (tcp6_table->table[i].dwOwningPid))
-					continue;
-
-				network_hash = _app_network_gethash (
-					AF_INET6,
-					tcp6_table->table[i].dwOwningPid,
-					tcp6_table->table[i].ucRemoteAddr,
-					tcp6_table->table[i].dwRemotePort,
-					tcp6_table->table[i].ucLocalAddr,
-					tcp6_table->table[i].dwLocalPort,
-					IPPROTO_TCP,
-					tcp6_table->table[i].dwState
-				);
-
-				ptr_network = _app_network_getitem (network_hash);
-
-				if (ptr_network)
-				{
-					_app_network_update_tcp6_stats (ptr_network, &tcp6_table->table[i]);
-
-					_r_queuedlock_acquireexclusive (&network_context->lock_checker);
-					_r_obj_addhashtablepointer (network_context->checker_ptr, network_hash, NULL);
-					_r_queuedlock_releaseexclusive (&network_context->lock_checker);
-
-					_r_obj_dereference (ptr_network);
-
-					continue;
-				}
-
-				ptr_network = (PITEM_NETWORK)_r_obj_allocate (sizeof (ITEM_NETWORK), &_app_dereferencenetwork);
-
-				if (!_app_network_getpath (ptr_network, tcp6_table->table[i].dwOwningPid, tcp6_table->table[i].OwningModuleInfo))
-				{
-					_r_obj_dereference (ptr_network);
-
-					continue;
-				}
-
-				ptr_network->af = AF_INET6;
-				ptr_network->protocol = IPPROTO_TCP;
-				ptr_network->protocol_str = _r_obj_createstring (_app_db_getprotoname (ptr_network->protocol, ptr_network->af, L"<unknown protocol>"));
-
-				RtlCopyMemory (ptr_network->remote_addr6.u.Byte, tcp6_table->table[i].ucRemoteAddr, FWP_V6_ADDR_SIZE);
-				ptr_network->remote_port = _r_byteswap_ushort ((USHORT)tcp6_table->table[i].dwRemotePort);
-				RtlCopyMemory (ptr_network->local_addr6.u.Byte, tcp6_table->table[i].ucLocalAddr, FWP_V6_ADDR_SIZE);
-				ptr_network->local_port = _r_byteswap_ushort ((USHORT)tcp6_table->table[i].dwLocalPort);
-
-				ptr_network->state = tcp6_table->table[i].dwState;
-
 				_app_network_update_tcp6_stats (ptr_network, &tcp6_table->table[i]);
 
-				if (tcp6_table->table[i].dwState == MIB_TCP_STATE_ESTAB)
-				{
-					if (_app_network_isvalidconnection (ptr_network->af, &ptr_network->remote_addr6) || _app_network_isvalidconnection (ptr_network->af, &ptr_network->local_addr6))
-						ptr_network->is_connection = TRUE;
-				}
+				_r_obj_addhashtablepointer (network_context->checker_ptr, network_hash, NULL);
 
-				_r_queuedlock_acquireexclusive (&network_context->lock_network);
-				_r_obj_addhashtablepointer (network_context->network_ptr, network_hash, ptr_network);
-				_r_queuedlock_releaseexclusive (&network_context->lock_network);
+				_r_obj_dereference (ptr_network);
 
-				_r_queuedlock_acquireexclusive (&network_context->lock_checker);
-				_r_obj_addhashtablepointer (network_context->checker_ptr, network_hash, _r_obj_reference (ptr_network->path));
-				_r_queuedlock_releaseexclusive (&network_context->lock_checker);
+				continue;
 			}
+
+			ptr_network = (PITEM_NETWORK)_r_obj_allocate (sizeof (ITEM_NETWORK), &_app_dereferencenetwork);
+
+			if (!_app_network_getpath (ptr_network, tcp6_table->table[i].dwOwningPid, tcp6_table->table[i].OwningModuleInfo))
+			{
+				_r_obj_dereference (ptr_network);
+
+				continue;
+			}
+
+			ptr_network->af = AF_INET6;
+			ptr_network->protocol = IPPROTO_TCP;
+			ptr_network->protocol_str = _r_obj_createstring (_app_db_getprotoname (ptr_network->protocol, ptr_network->af, L"<unknown protocol>"));
+
+			RtlCopyMemory (ptr_network->remote_addr6.u.Byte, tcp6_table->table[i].ucRemoteAddr, FWP_V6_ADDR_SIZE);
+			ptr_network->remote_port = _r_byteswap_ushort ((USHORT)tcp6_table->table[i].dwRemotePort);
+			RtlCopyMemory (ptr_network->local_addr6.u.Byte, tcp6_table->table[i].ucLocalAddr, FWP_V6_ADDR_SIZE);
+			ptr_network->local_port = _r_byteswap_ushort ((USHORT)tcp6_table->table[i].dwLocalPort);
+
+			ptr_network->state = tcp6_table->table[i].dwState;
+
+			_app_network_update_tcp6_stats (ptr_network, &tcp6_table->table[i]);
+
+			if (tcp6_table->table[i].dwState == MIB_TCP_STATE_ESTAB)
+			{
+				if (_app_network_isvalidconnection (ptr_network->af, &ptr_network->remote_addr6) || _app_network_isvalidconnection (ptr_network->af, &ptr_network->local_addr6))
+					ptr_network->is_connection = TRUE;
+			}
+
+			_r_queuedlock_acquireexclusive (&network_context->lock_network);
+			_r_obj_addhashtablepointer (network_context->network_ptr, network_hash, ptr_network);
+			_r_queuedlock_releaseexclusive (&network_context->lock_network);
+
+			_r_obj_addhashtablepointer (network_context->checker_ptr, network_hash, _r_obj_reference (ptr_network));
 		}
 	}
 
 	// UDP IPv4
-	required_size = 0;
-	GetExtendedUdpTable (NULL, &required_size, FALSE, AF_INET, UDP_TABLE_OWNER_MODULE, 0);
+	network_context->udp4_complete = _app_network_querytable (&buffer, &allocated_size, AF_INET, IPPROTO_UDP);
 
-	if (required_size)
+	if (network_context->udp4_complete)
 	{
-		if (allocated_size < required_size)
-		{
-			buffer = _r_mem_reallocate (buffer, required_size);
-
-			allocated_size = required_size;
-		}
-
 		udp4_table = (PMIB_UDPTABLE_OWNER_MODULE)buffer;
-		status = GetExtendedUdpTable (udp4_table, &required_size, FALSE, AF_INET, UDP_TABLE_OWNER_MODULE, 0);
 
-		if (status == NO_ERROR)
+		for (ULONG i = 0; i < udp4_table->dwNumEntries; i++)
 		{
-			udp4_complete = TRUE;
+			if (_app_network_iswaitingconnection (udp4_table->table[i].dwOwningPid))
+				continue;
 
-			for (ULONG i = 0; i < udp4_table->dwNumEntries; i++)
+			RtlZeroMemory (&local_addr, sizeof (IN_ADDR));
+
+			local_addr.S_un.S_addr = udp4_table->table[i].dwLocalAddr;
+
+			network_hash = _app_network_gethash (AF_INET, udp4_table->table[i].dwOwningPid, NULL, 0, 0, &local_addr, udp4_table->table[i].dwLocalPort, 0, IPPROTO_UDP, 0);
+
+			ptr_network = _app_network_getitem (network_hash);
+
+			if (ptr_network)
 			{
-				RtlZeroMemory (&local_addr, sizeof (IN_ADDR));
-
-				local_addr.S_un.S_addr = udp4_table->table[i].dwLocalAddr;
-
-				network_hash = _app_network_gethash (AF_INET, udp4_table->table[i].dwOwningPid, NULL, 0, &local_addr, udp4_table->table[i].dwLocalPort, IPPROTO_UDP, 0);
-
-				ptr_network = _app_network_getitem (network_hash);
-
-				if (ptr_network)
-				{
-					_app_network_update_udp_stats (ptr_network, network_context, udp4_table->table[i].dwOwningPid, udp4_table->table[i].liCreateTimestamp.QuadPart, 0);
-
-					_r_queuedlock_acquireexclusive (&network_context->lock_checker);
-					_r_obj_addhashtablepointer (network_context->checker_ptr, network_hash, NULL);
-					_r_queuedlock_releaseexclusive (&network_context->lock_checker);
-
-					_r_obj_dereference (ptr_network);
-
-					continue;
-				}
-
-				if (_app_network_iswaitingconnection (udp4_table->table[i].dwOwningPid))
-					continue;
-
-				ptr_network = (PITEM_NETWORK)_r_obj_allocate (sizeof (ITEM_NETWORK), &_app_dereferencenetwork);
-
-				if (!_app_network_getpath (ptr_network, udp4_table->table[i].dwOwningPid, udp4_table->table[i].OwningModuleInfo))
-				{
-					_r_obj_dereference (ptr_network);
-
-					continue;
-				}
-
-				ptr_network->af = AF_INET;
-				ptr_network->protocol = IPPROTO_UDP;
-				ptr_network->protocol_str = _r_obj_createstring (_app_db_getprotoname (ptr_network->protocol, ptr_network->af, L"<unknown protocol>"));
-
-				ptr_network->local_addr.S_un.S_addr = udp4_table->table[i].dwLocalAddr;
-				ptr_network->local_port = _r_byteswap_ushort ((USHORT)udp4_table->table[i].dwLocalPort);
-
 				_app_network_update_udp_stats (ptr_network, network_context, udp4_table->table[i].dwOwningPid, udp4_table->table[i].liCreateTimestamp.QuadPart, 0);
 
-				if (_app_network_isvalidconnection (ptr_network->af, &ptr_network->local_addr))
-					ptr_network->is_connection = TRUE;
+				_r_obj_addhashtablepointer (network_context->checker_ptr, network_hash, NULL);
 
-				_r_queuedlock_acquireexclusive (&network_context->lock_network);
-				_r_obj_addhashtablepointer (network_context->network_ptr, network_hash, ptr_network);
-				_r_queuedlock_releaseexclusive (&network_context->lock_network);
+				_r_obj_dereference (ptr_network);
 
-				_r_queuedlock_acquireexclusive (&network_context->lock_checker);
-				_r_obj_addhashtablepointer (network_context->checker_ptr, network_hash, _r_obj_reference (ptr_network->path));
-				_r_queuedlock_releaseexclusive (&network_context->lock_checker);
+				continue;
 			}
+
+			ptr_network = (PITEM_NETWORK)_r_obj_allocate (sizeof (ITEM_NETWORK), &_app_dereferencenetwork);
+
+			if (!_app_network_getpath (ptr_network, udp4_table->table[i].dwOwningPid, udp4_table->table[i].OwningModuleInfo))
+			{
+				_r_obj_dereference (ptr_network);
+
+				continue;
+			}
+
+			ptr_network->af = AF_INET;
+			ptr_network->protocol = IPPROTO_UDP;
+			ptr_network->protocol_str = _r_obj_createstring (_app_db_getprotoname (ptr_network->protocol, ptr_network->af, L"<unknown protocol>"));
+
+			ptr_network->local_addr.S_un.S_addr = udp4_table->table[i].dwLocalAddr;
+			ptr_network->local_port = _r_byteswap_ushort ((USHORT)udp4_table->table[i].dwLocalPort);
+
+			_app_network_update_udp_stats (ptr_network, network_context, udp4_table->table[i].dwOwningPid, udp4_table->table[i].liCreateTimestamp.QuadPart, 0);
+
+			if (_app_network_isvalidconnection (ptr_network->af, &ptr_network->local_addr))
+				ptr_network->is_connection = TRUE;
+
+			_r_queuedlock_acquireexclusive (&network_context->lock_network);
+			_r_obj_addhashtablepointer (network_context->network_ptr, network_hash, ptr_network);
+			_r_queuedlock_releaseexclusive (&network_context->lock_network);
+
+			_r_obj_addhashtablepointer (network_context->checker_ptr, network_hash, _r_obj_reference (ptr_network));
 		}
 	}
 
 	// UDP IPv6
-	required_size = 0;
-	GetExtendedUdpTable (NULL, &required_size, FALSE, AF_INET6, UDP_TABLE_OWNER_MODULE, 0);
+	network_context->udp6_complete = _app_network_querytable (&buffer, &allocated_size, AF_INET6, IPPROTO_UDP);
 
-	if (required_size)
+	if (network_context->udp6_complete)
 	{
-		if (allocated_size < required_size)
-		{
-			buffer = _r_mem_reallocate (buffer, required_size);
-			allocated_size = required_size;
-		}
-
 		udp6_table = (PMIB_UDP6TABLE_OWNER_MODULE)buffer;
-		status = GetExtendedUdpTable (udp6_table, &required_size, FALSE, AF_INET6, UDP_TABLE_OWNER_MODULE, 0);
 
-		if (status == NO_ERROR)
+		for (ULONG i = 0; i < udp6_table->dwNumEntries; i++)
 		{
-			udp6_complete = TRUE;
+			if (_app_network_iswaitingconnection (udp6_table->table[i].dwOwningPid))
+				continue;
 
-			for (ULONG i = 0; i < udp6_table->dwNumEntries; i++)
+			network_hash = _app_network_gethash (AF_INET6, udp6_table->table[i].dwOwningPid, NULL, 0, 0, udp6_table->table[i].ucLocalAddr, udp6_table->table[i].dwLocalPort, udp6_table->table[i].dwLocalScopeId, IPPROTO_UDP, 0);
+
+			ptr_network = _app_network_getitem (network_hash);
+
+			if (ptr_network)
 			{
-				network_hash = _app_network_gethash (AF_INET6, udp6_table->table[i].dwOwningPid, NULL, 0, udp6_table->table[i].ucLocalAddr, udp6_table->table[i].dwLocalPort, IPPROTO_UDP, 0);
+				_app_network_update_udp_stats (ptr_network, network_context, udp6_table->table[i].dwOwningPid, udp6_table->table[i].liCreateTimestamp.QuadPart, _r_byteswap_ulong (udp6_table->table[i].dwLocalScopeId));
 
-				ptr_network = _app_network_getitem (network_hash);
+				_r_obj_addhashtablepointer (network_context->checker_ptr, network_hash, NULL);
 
-				if (ptr_network)
-				{
-					_app_network_update_udp_stats (ptr_network, network_context, udp6_table->table[i].dwOwningPid, udp6_table->table[i].liCreateTimestamp.QuadPart, udp6_table->table[i].dwLocalScopeId);
+				_r_obj_dereference (ptr_network);
 
-					_r_queuedlock_acquireexclusive (&network_context->lock_checker);
-					_r_obj_addhashtablepointer (network_context->checker_ptr, network_hash, NULL);
-					_r_queuedlock_releaseexclusive (&network_context->lock_checker);
-
-					_r_obj_dereference (ptr_network);
-
-					continue;
-				}
-
-				if (_app_network_iswaitingconnection (udp6_table->table[i].dwOwningPid))
-					continue;
-
-				ptr_network = (PITEM_NETWORK)_r_obj_allocate (sizeof (ITEM_NETWORK), &_app_dereferencenetwork);
-
-				if (!_app_network_getpath (ptr_network, udp6_table->table[i].dwOwningPid, udp6_table->table[i].OwningModuleInfo))
-				{
-					_r_obj_dereference (ptr_network);
-
-					continue;
-				}
-
-				ptr_network->af = AF_INET6;
-				ptr_network->protocol = IPPROTO_UDP;
-				ptr_network->protocol_str = _r_obj_createstring (_app_db_getprotoname (ptr_network->protocol, ptr_network->af, L"<unknown protocol>"));
-
-				RtlCopyMemory (ptr_network->local_addr6.u.Byte, udp6_table->table[i].ucLocalAddr, FWP_V6_ADDR_SIZE);
-				ptr_network->local_port = _r_byteswap_ushort ((USHORT)udp6_table->table[i].dwLocalPort);
-
-				_app_network_update_udp_stats (ptr_network, network_context, udp6_table->table[i].dwOwningPid, udp6_table->table[i].liCreateTimestamp.QuadPart, udp6_table->table[i].dwLocalScopeId);
-
-				if (_app_network_isvalidconnection (ptr_network->af, &ptr_network->local_addr6))
-					ptr_network->is_connection = TRUE;
-
-				_r_queuedlock_acquireexclusive (&network_context->lock_network);
-				_r_obj_addhashtablepointer (network_context->network_ptr, network_hash, ptr_network);
-				_r_queuedlock_releaseexclusive (&network_context->lock_network);
-
-				_r_queuedlock_acquireexclusive (&network_context->lock_checker);
-				_r_obj_addhashtablepointer (network_context->checker_ptr, network_hash, _r_obj_reference (ptr_network->path));
-				_r_queuedlock_releaseexclusive (&network_context->lock_checker);
+				continue;
 			}
+
+			ptr_network = (PITEM_NETWORK)_r_obj_allocate (sizeof (ITEM_NETWORK), &_app_dereferencenetwork);
+
+			if (!_app_network_getpath (ptr_network, udp6_table->table[i].dwOwningPid, udp6_table->table[i].OwningModuleInfo))
+			{
+				_r_obj_dereference (ptr_network);
+
+				continue;
+			}
+
+			ptr_network->af = AF_INET6;
+			ptr_network->protocol = IPPROTO_UDP;
+			ptr_network->protocol_str = _r_obj_createstring (_app_db_getprotoname (ptr_network->protocol, ptr_network->af, L"<unknown protocol>"));
+
+			RtlCopyMemory (ptr_network->local_addr6.u.Byte, udp6_table->table[i].ucLocalAddr, FWP_V6_ADDR_SIZE);
+			ptr_network->local_port = _r_byteswap_ushort ((USHORT)udp6_table->table[i].dwLocalPort);
+
+			_app_network_update_udp_stats (ptr_network, network_context, udp6_table->table[i].dwOwningPid, udp6_table->table[i].liCreateTimestamp.QuadPart, _r_byteswap_ulong (udp6_table->table[i].dwLocalScopeId));
+
+			if (_app_network_isvalidconnection (ptr_network->af, &ptr_network->local_addr6))
+				ptr_network->is_connection = TRUE;
+
+			_r_queuedlock_acquireexclusive (&network_context->lock_network);
+			_r_obj_addhashtablepointer (network_context->network_ptr, network_hash, ptr_network);
+			_r_queuedlock_releaseexclusive (&network_context->lock_network);
+
+			_r_obj_addhashtablepointer (network_context->checker_ptr, network_hash, _r_obj_reference (ptr_network));
 		}
 	}
 
-	udp_stats_end_refresh (network_context->udp_stats, udp4_complete, udp6_complete);
+	udp_stats_end_refresh (network_context->udp_stats, network_context->udp4_complete, network_context->udp6_complete);
 
 	if (buffer)
 		_r_mem_free (buffer);
@@ -627,33 +605,15 @@ PITEM_NETWORK _app_network_getitem (
 	return ptr_network;
 }
 
-_Success_ (return != 0)
-ULONG _app_network_getappitem (
-	_In_ ULONG network_hash
-)
-{
-	PITEM_NETWORK ptr_network;
-	ULONG hash_code;
-
-	ptr_network = _app_network_getitem (network_hash);
-
-	if (!ptr_network)
-		return 0;
-
-	hash_code = ptr_network->app_hash;
-
-	_r_obj_dereference (ptr_network);
-
-	return hash_code;
-}
-
 ULONG _app_network_gethash (
 	_In_ ADDRESS_FAMILY af,
 	_In_ ULONG pid,
 	_In_opt_ LPCVOID remote_addr,
 	_In_opt_ ULONG remote_port,
+	_In_ ULONG remote_scope_id,
 	_In_opt_ LPCVOID local_addr,
 	_In_opt_ ULONG local_port,
+	_In_ ULONG local_scope_id,
 	_In_ UINT8 proto,
 	_In_opt_ ULONG state
 )
@@ -669,13 +629,15 @@ ULONG _app_network_gethash (
 	_r_str_printf (
 		network_string,
 		RTL_NUMBER_OF (network_string),
-		L"%" TEXT (PRIu8) L"_%" TEXT (PR_ULONG) L"_%s_%" TEXT (PR_ULONG) L"_%s_%" TEXT (PR_ULONG) L"_%" TEXT (PRIu8) L"_%" TEXT (PR_ULONG),
+		L"%u_%" TEXT (PR_ULONG) L"_%s_%" TEXT (PR_ULONG) L"_%" TEXT (PR_ULONG) L"_%s_%" TEXT (PR_ULONG) L"_%" TEXT (PR_ULONG) L"_%u_%" TEXT (PR_ULONG),
 		af,
 		pid,
 		remote_address,
 		remote_port,
+		remote_scope_id,
 		local_address,
 		local_port,
+		local_scope_id,
 		proto,
 		state
 	);
@@ -869,23 +831,21 @@ VOID _app_network_printlistviewtable (
 )
 {
 	PITEM_NETWORK ptr_network = NULL;
-	PR_STRING string;
 	ULONG_PTR enum_key = 0;
 	ULONG app_hash, network_hash;
 	INT item_count;
-	BOOLEAN is_highlight = FALSE, is_refresh = FALSE;
+	BOOLEAN is_complete, is_highlight = FALSE, is_refresh = FALSE;
 
 	if (_r_config_getboolean (L"IsEnableHighlighting", TRUE, NULL) && _r_config_getboolean (L"IsHighlightConnection", TRUE, L"colors"))
 		is_highlight = TRUE;
 
-	// add new connections into listview
-	_r_queuedlock_acquireshared (&network_context->lock_network);
+	if (!_InterlockedCompareExchange (&network_context->is_update_pending, 0, 0))
+		return;
 
-	while (_r_obj_enumhashtablepointer (network_context->network_ptr, (PVOID_PTR)&ptr_network, &network_hash, &enum_key))
+	// The worker will leave this snapshot alone until the UI has consumed it.
+	while (_r_obj_enumhashtablepointer (network_context->checker_ptr, (PVOID_PTR)&ptr_network, &network_hash, &enum_key))
 	{
-		string = (PR_STRING)_r_obj_findhashtablepointer (network_context->checker_ptr, network_hash);
-
-		if (!string)
+		if (!ptr_network)
 			continue;
 
 		_app_listview_addnetworkitem (network_context->hwnd, network_hash);
@@ -896,14 +856,47 @@ VOID _app_network_printlistviewtable (
 		// resolve network address
 		_app_queue_resolver (network_context->hwnd, IDC_NETWORK, network_hash, ptr_network);
 
-		_r_obj_dereference (string);
+		is_refresh = TRUE;
+	}
+
+	// remove closed connections from list
+	item_count = _r_listview_getitemcount (network_context->hwnd, IDC_NETWORK);
+
+	for (INT i = item_count - 1; i != INT_ERROR; i--)
+	{
+		network_hash = (ULONG)_app_listview_getitemcontext (network_context->hwnd, IDC_NETWORK, i);
+
+		if (_r_obj_findhashtable (network_context->checker_ptr, network_hash))
+			continue;
+
+		app_hash = 0;
+		ptr_network = _app_network_getitem (network_hash);
+
+		if (ptr_network)
+		{
+			app_hash = ptr_network->app_hash;
+
+			if (ptr_network->protocol == IPPROTO_TCP)
+				is_complete = ptr_network->af == AF_INET ? network_context->tcp4_complete : network_context->tcp6_complete;
+			else
+				is_complete = ptr_network->af == AF_INET ? network_context->udp4_complete : network_context->udp6_complete;
+
+			_r_obj_dereference (ptr_network);
+
+			if (!is_complete)
+				continue;
+		}
+
+		_r_listview_deleteitem (network_context->hwnd, IDC_NETWORK, i);
+		_app_network_removeitem (network_hash);
+
+		if (app_hash && is_highlight)
+			_app_listview_updateby_param (network_context->hwnd, app_hash, PR_SETITEM_REDRAW, TRUE); // redraw listview item
 
 		is_refresh = TRUE;
 	}
 
-	_r_queuedlock_releaseshared (&network_context->lock_network);
-
-	// refresh network tab (traffic counters change on every pass)
+	// traffic counters change on every pass
 	if (is_refresh)
 	{
 		_app_listview_updateby_id (network_context->hwnd, IDC_NETWORK, PR_UPDATE_NORESIZE);
@@ -914,28 +907,7 @@ VOID _app_network_printlistviewtable (
 		_app_listview_sort (network_context->hwnd, IDC_NETWORK, INT_ERROR, FALSE);
 	}
 
-	// remove closed connections from list
-	item_count = _r_listview_getitemcount (network_context->hwnd, IDC_NETWORK);
-
-	if (!item_count)
-		return;
-
-	for (INT i = item_count - 1; i != INT_ERROR; i--)
-	{
-		network_hash = (ULONG)_app_listview_getitemcontext (network_context->hwnd, IDC_NETWORK, i);
-
-		if (_r_obj_findhashtable (network_context->checker_ptr, network_hash))
-			continue;
-
-		_r_listview_deleteitem (network_context->hwnd, IDC_NETWORK, i);
-
-		app_hash = _app_network_getappitem (network_hash);
-
-		_app_network_removeitem (network_hash);
-
-		if (app_hash && is_highlight)
-			_app_listview_updateby_param (network_context->hwnd, app_hash, PR_SETITEM_REDRAW, TRUE); // redraw listview item
-	}
+	_InterlockedExchange (&network_context->is_update_pending, FALSE);
 }
 
 VOID _app_network_removeitem (
@@ -959,17 +931,51 @@ VOID NTAPI _app_network_threadproc (
 )
 {
 	PITEM_NETWORK_CONTEXT network_context;
+	BOOLEAN was_enabled = FALSE, is_enabled, is_snapshot_ready = FALSE;
+	NTSTATUS status;
 
 	network_context = (PITEM_NETWORK_CONTEXT)arglist;
 
-	while (TRUE)
+	do
 	{
-		// update network table
-		_app_network_generatetable (network_context);
-		_app_network_printlistviewtable (network_context);
+		is_enabled = _r_config_getboolean (L"IsNetworkMonitorEnabled", TRUE, NULL);
 
-		_r_sys_waitforsingleobject (NtCurrentThread (), 2000);
+		if (!is_snapshot_ready && (is_enabled || was_enabled) && !_InterlockedCompareExchange (&network_context->is_update_pending, TRUE, FALSE))
+		{
+			if (is_enabled)
+			{
+				if (!was_enabled && network_context->is_udp_requested)
+				{
+					network_context->udp_stats = udp_stats_create ();
+					status = udp_stats_start (network_context->udp_stats);
+
+					if (status != STATUS_SUCCESS && status != STATUS_ALREADY_INITIALIZED)
+						_r_log (LOG_LEVEL_WARNING, NULL, L"udp_stats_start", NULL, status);
+				}
+
+				_app_network_generatetable (network_context);
+			}
+			else
+			{
+				udp_stats_destroy (network_context->udp_stats);
+				network_context->udp_stats = NULL;
+
+				_r_obj_clearhashtable (network_context->checker_ptr);
+				network_context->tcp4_complete = TRUE;
+				network_context->tcp6_complete = TRUE;
+				network_context->udp4_complete = TRUE;
+				network_context->udp6_complete = TRUE;
+			}
+
+			was_enabled = is_enabled;
+			is_snapshot_ready = TRUE;
+		}
+
+		if (is_snapshot_ready && PostMessageW (network_context->hwnd, WM_NETWORK_UPDATE, 0, 0))
+			is_snapshot_ready = FALSE;
 	}
+	while (_r_sys_waitforsingleobject (network_context->hstop_event, 2000) == STATUS_TIMEOUT);
 
-	_app_network_uninitialize (network_context);
+	udp_stats_destroy (network_context->udp_stats);
+	network_context->udp_stats = NULL;
 }

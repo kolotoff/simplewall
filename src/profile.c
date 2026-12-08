@@ -413,8 +413,8 @@ PITEM_APP _app_addapplication (
 {
 	WCHAR path_full[0x400];
 	R_STRINGREF path_sr;
-	PITEM_APP ptr_app;
-	ULONG app_hash;
+	PITEM_APP ptr_app, ptr_existing;
+	ULONG app_hash, path_length;
 	BOOLEAN is_ntoskrnl;
 
 	if (_r_obj_isstringempty2 (path) || (_app_isappvalidpath (path) && _r_fs_isdirectory (&path->sr)))
@@ -425,14 +425,21 @@ PITEM_APP _app_addapplication (
 	// prevent possible duplicate apps entries with short path (issue #640)
 	if (_r_str_findchar (&path_sr, L'~', FALSE) != SIZE_MAX)
 	{
-		if (GetLongPathNameW (path_sr.buffer, path_full, RTL_NUMBER_OF (path_full)))
+		path_length = GetLongPathNameW (path_sr.buffer, path_full, RTL_NUMBER_OF (path_full));
+
+		if (path_length && path_length < RTL_NUMBER_OF (path_full))
 			_r_obj_initializestringref (&path_sr, path_full);
 	}
 
 	app_hash = _r_str_gethash (&path_sr, TRUE);
 
-	if (_app_isappfound (app_hash))
-		return _app_getappitem (app_hash); // already exists
+	if (!app_hash)
+		return NULL;
+
+	ptr_app = _app_getappitem (app_hash);
+
+	if (ptr_app)
+		return ptr_app;
 
 	ptr_app = (PITEM_APP)_r_obj_allocate (sizeof (ITEM_APP), &_app_dereferenceapp);
 	is_ntoskrnl = (app_hash == config.ntoskrnl_hash);
@@ -492,10 +499,19 @@ PITEM_APP _app_addapplication (
 	ptr_app->guids = _r_obj_createarray (sizeof (GUID), 0x02, NULL); // initialize guids array
 	ptr_app->timestamp = _r_unixtime_now ();
 
-	// insert object into the table
-	//_r_queuedlock_acquireexclusive (&lock_apps);
-	_r_obj_addhashtablepointer (apps_table, app_hash, ptr_app);
-	//_r_queuedlock_releaseexclusive (&lock_apps);
+	_r_queuedlock_acquireexclusive (&lock_apps);
+
+	ptr_existing = (PITEM_APP)_r_obj_findhashtablepointer (apps_table, app_hash);
+
+	if (!ptr_existing && _r_obj_addhashtablepointer (apps_table, app_hash, ptr_app))
+		_r_obj_reference (ptr_app); // the table owns a reference
+	else
+		_r_obj_clearreference ((PVOID_PTR)&ptr_app);
+
+	_r_queuedlock_releaseexclusive (&lock_apps);
+
+	if (!ptr_app)
+		return ptr_existing;
 
 	// insert item
 	if (hwnd)
@@ -505,7 +521,7 @@ PITEM_APP _app_addapplication (
 	if (!_r_obj_isstringempty (ptr_app->real_path) && _app_isappvalidbinary (ptr_app->real_path))
 		_app_getfileinformation (ptr_app->real_path, app_hash, ptr_app->type, _app_listview_getbytype (ptr_app->type));
 
-	return (PITEM_APP)_r_obj_reference (ptr_app);
+	return ptr_app;
 }
 
 PITEM_RULE _app_addrule (
@@ -608,10 +624,10 @@ PITEM_RULE _app_getrulebyid (
 	PITEM_RULE ptr_rule;
 
 	_r_queuedlock_acquireshared (&lock_rules);
-	ptr_rule = (PITEM_RULE)_r_obj_getlistitem (rules_list, index);
+	ptr_rule = (PITEM_RULE)_r_obj_referencesafe (_r_obj_getlistitem (rules_list, index));
 	_r_queuedlock_releaseshared (&lock_rules);
 
-	return (PITEM_RULE)_r_obj_referencesafe (ptr_rule);
+	return ptr_rule;
 }
 
 _Ret_maybenull_
@@ -632,9 +648,10 @@ PITEM_RULE _app_getrulebyhash (
 
 		if (ptr_rule && ptr_rule->is_readonly && ptr_rule->rule_hash == rule_hash)
 		{
+			_r_obj_reference (ptr_rule);
 			_r_queuedlock_releaseshared (&lock_rules);
 
-			return (PITEM_RULE)_r_obj_reference (ptr_rule);
+			return ptr_rule;
 		}
 	}
 
@@ -814,7 +831,9 @@ VOID _app_freeapplication (
 		_r_queuedlock_releaseshared (&lock_rules);
 	}
 
+	_r_queuedlock_acquireexclusive (&lock_apps);
 	_r_obj_removehashtableitem (apps_table, app_hash);
+	_r_queuedlock_releaseexclusive (&lock_apps);
 }
 
 VOID _app_getcount (
@@ -984,7 +1003,7 @@ VOID _app_ruleremoveapp (
 	if (!ptr_rule->apps || !_r_obj_removehashtableitem (ptr_rule->apps, app_hash))
 		return;
 
-	if (ptr_rule->is_enabled && _r_obj_isempty2 (ptr_rule->apps))
+	if (ptr_rule->is_enabled && !ptr_rule->is_forservice && !ptr_rule->is_fordriver && _r_obj_isempty2 (ptr_rule->apps))
 	{
 		ptr_rule->is_enabled = FALSE;
 		ptr_rule->is_haveerrors = FALSE;
@@ -1554,7 +1573,8 @@ VOID _app_profile_load_internal (
 	status_res = _app_profile_load_fromresource (&db_info_buffer, resource_name);
 
 	// NOTE: prefer new profile version for 3.4+
-	is_loadfromresource = (!NT_SUCCESS (status_file)) ? TRUE : (db_info_file.version < db_info_buffer.version) || (db_info_file.timestamp < db_info_buffer.timestamp);
+	is_loadfromresource = !NT_SUCCESS (status_file) || (NT_SUCCESS (status_res) &&
+		((db_info_file.version < db_info_buffer.version) || (db_info_file.timestamp < db_info_buffer.timestamp)));
 
 	db_info = is_loadfromresource ? &db_info_buffer : &db_info_file;
 
@@ -1626,7 +1646,7 @@ NTSTATUS _app_profile_load (
 {
 	DB_INFORMATION db_info;
 	BOOLEAN is_update;
-	NTSTATUS status;
+	NTSTATUS backup_status, status;
 
 	status = _app_db_initialize (&db_info, TRUE);
 
@@ -1644,7 +1664,7 @@ NTSTATUS _app_profile_load (
 		goto CleanupExit;
 	}
 
-	if (path_custom && _r_fs_isexists (&path_custom->sr))
+	if (path_custom)
 	{
 		status = _app_db_openfromfile (&db_info, path_custom, XML_TYPE_PROFILE);
 	}
@@ -1655,7 +1675,12 @@ NTSTATUS _app_profile_load (
 		status = _app_db_openfromfile (&db_info, profile_info.profile_path, XML_TYPE_PROFILE);
 
 		if (!NT_SUCCESS (status))
-			status = _app_db_openfromfile (&db_info, profile_info.profile_path_backup, XML_TYPE_PROFILE);
+		{
+			backup_status = _app_db_openfromfile (&db_info, profile_info.profile_path_backup, XML_TYPE_PROFILE);
+
+			if (NT_SUCCESS (backup_status) || status == STATUS_OBJECT_NAME_NOT_FOUND || status == STATUS_OBJECT_PATH_NOT_FOUND)
+				status = backup_status;
+		}
 
 		_r_queuedlock_releaseshared (&lock_profile);
 	}
@@ -1715,7 +1740,7 @@ NTSTATUS _app_profile_save (
 	DB_INFORMATION db_info;
 	LONG64 timestamp;
 	BOOLEAN is_backuprequired = FALSE;
-	NTSTATUS status;
+	NTSTATUS backup_status, status;
 
 	status = _app_db_initialize (&db_info, FALSE);
 
@@ -1735,6 +1760,8 @@ NTSTATUS _app_profile_save (
 
 	timestamp = _r_unixtime_now ();
 
+	_r_queuedlock_acquireexclusive (&lock_profile);
+
 	if (_r_config_getboolean (L"IsBackupProfile", TRUE, NULL))
 	{
 		if (!_r_fs_isexists (&profile_info.profile_path_backup->sr))
@@ -1744,8 +1771,12 @@ NTSTATUS _app_profile_save (
 			is_backuprequired = TRUE;
 	}
 
-	_r_queuedlock_acquireexclusive (&lock_profile);
-	status = _app_db_savetofile (&db_info, profile_info.profile_path, XML_VERSION_MAXIMUM, XML_TYPE_PROFILE, timestamp);
+	status = _app_db_savetofile (&db_info, profile_info.profile_path, XML_VERSION_MAXIMUM, XML_TYPE_PROFILE, timestamp,
+		is_backuprequired ? profile_info.profile_path_backup : NULL, &backup_status);
+
+	if (NT_SUCCESS (status) && is_backuprequired && NT_SUCCESS (backup_status))
+		_r_config_setlong64 (L"BackupTimestamp", timestamp, NULL);
+
 	_r_queuedlock_releaseexclusive (&lock_profile);
 
 	if (!NT_SUCCESS (status))
@@ -1762,13 +1793,8 @@ NTSTATUS _app_profile_save (
 
 	_app_db_destroy (&db_info);
 
-	// make backup
-	if (is_backuprequired)
-	{
-		_r_fs_copyfile (&profile_info.profile_path->sr, &profile_info.profile_path_backup->sr, FALSE);
-
-		_r_config_setlong64 (L"BackupTimestamp", timestamp, NULL);
-	}
+	if (!NT_SUCCESS (backup_status))
+		_r_log (LOG_LEVEL_ERROR, NULL, L"_app_db_savetofile", profile_info.profile_path_backup->buffer, backup_status);
 
 	return status;
 }
@@ -2287,7 +2313,6 @@ BOOLEAN _app_autorules_applytoapp (
 
 	ptr_app->is_enabled = is_allow;
 	ptr_app->is_silent = !is_allow;
-	ptr_app->last_notify = _r_unixtime_now ();
 
 	if (_wfp_isfiltersinstalled ())
 	{

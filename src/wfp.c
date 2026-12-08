@@ -57,7 +57,7 @@ HANDLE _wfp_getenginehandle ()
 				break;
 			}
 		}
-		while (--attempts);
+		while (TRUE);
 
 		_r_initonce_end (&init_once);
 	}
@@ -204,19 +204,70 @@ PR_STRING _wfp_getlayername (
 	return string;
 }
 
+static BOOLEAN _wfp_addpolicyobjects (
+	_In_ HANDLE engine_handle,
+	_In_ BOOLEAN add_provider,
+	_In_ BOOLEAN add_sublayer
+)
+{
+	FWPM_PROVIDER0 provider = {0};
+	FWPM_SUBLAYER0 sublayer = {0};
+	ULONG status;
+
+	if (add_provider)
+	{
+		provider.displayData.name = _r_app_getname ();
+		provider.displayData.description = _r_app_getname ();
+		provider.providerKey = GUID_WfpProvider;
+
+		if (!config.is_filterstemporary)
+			provider.flags = FWPM_PROVIDER_FLAG_PERSISTENT;
+
+		status = FwpmProviderAdd0 (engine_handle, &provider, NULL);
+
+		if (status != ERROR_SUCCESS)
+		{
+			_r_log (LOG_LEVEL_ERROR, &GUID_TrayIcon, L"FwpmProviderAdd0", NULL, status);
+
+			return FALSE;
+		}
+	}
+
+	if (add_sublayer)
+	{
+		sublayer.displayData.name = _r_app_getname ();
+		sublayer.displayData.description = _r_app_getname ();
+		sublayer.providerKey = (LPGUID)&GUID_WfpProvider;
+		sublayer.subLayerKey = GUID_WfpSublayer;
+		sublayer.weight = (UINT16)_r_config_getlong (L"SublayerWeight", FWW_SUBLAYER, NULL);
+
+		if (!config.is_filterstemporary)
+			sublayer.flags = FWPM_SUBLAYER_FLAG_PERSISTENT;
+
+		status = FwpmSubLayerAdd0 (engine_handle, &sublayer, NULL);
+
+		if (status != ERROR_SUCCESS)
+		{
+			_r_log (LOG_LEVEL_ERROR, &GUID_TrayIcon, L"FwpmSubLayerAdd0", NULL, status);
+
+			return FALSE;
+		}
+	}
+
+	return TRUE;
+}
+
 BOOLEAN _wfp_initialize (
 	_In_opt_ HWND hwnd,
 	_In_ HANDLE engine_handle
 )
 {
-	FWPM_PROVIDER0 provider;
-	FWPM_SUBLAYER0 sublayer;
 	FWP_VALUE0 *fwp_query = NULL, val;
-	BOOLEAN is_intransact, is_providerexist, is_sublayerexist;
+	BOOLEAN is_providerexist, is_sublayerexist;
 	BOOLEAN is_success = TRUE; // already initialized
 	ULONG status;
 
-	_r_queuedlock_acquireshared (&lock_transaction);
+	_r_queuedlock_acquireexclusive (&lock_transaction);
 
 	_app_setenginesecurity (engine_handle);
 
@@ -226,84 +277,26 @@ BOOLEAN _wfp_initialize (
 
 	if (!is_providerexist || !is_sublayerexist)
 	{
-		is_intransact = _wfp_transact_start (engine_handle, DBG_ARG);
-
-		if (!is_providerexist)
+		if (!_wfp_transact_start (engine_handle, DBG_ARG))
 		{
-			// create provider
-			RtlZeroMemory (&provider, sizeof (FWPM_PROVIDER0));
+			is_success = FALSE;
 
-			provider.displayData.name = _r_app_getname ();
-			provider.displayData.description = _r_app_getname ();
-			provider.providerKey = GUID_WfpProvider;
-
-			if (!config.is_filterstemporary)
-				provider.flags = FWPM_PROVIDER_FLAG_PERSISTENT;
-
-			status = FwpmProviderAdd0 (engine_handle, &provider, NULL);
-
-			if (status != ERROR_SUCCESS && status != FWP_E_ALREADY_EXISTS)
-			{
-				if (is_intransact)
-				{
-					FwpmTransactionAbort0 (engine_handle);
-
-					is_intransact = FALSE;
-				}
-
-				_r_log (LOG_LEVEL_ERROR, &GUID_TrayIcon, L"FwpmProviderAdd0", NULL, status);
-
-				is_success = FALSE;
-
-				goto CleanupExit;
-			}
-			else
-			{
-				is_providerexist = TRUE;
-			}
+			goto CleanupExit;
 		}
 
-		if (!is_sublayerexist)
+		if (!_wfp_addpolicyobjects (engine_handle, !is_providerexist, !is_sublayerexist))
 		{
-			// create sublayer
-			RtlZeroMemory (&sublayer, sizeof (FWPM_SUBLAYER0));
+			FwpmTransactionAbort0 (engine_handle);
+			is_success = FALSE;
 
-			sublayer.displayData.name = _r_app_getname ();
-			sublayer.displayData.description = _r_app_getname ();
-			sublayer.providerKey = (LPGUID)&GUID_WfpProvider;
-			sublayer.subLayerKey = GUID_WfpSublayer;
-			sublayer.weight = (UINT16)_r_config_getlong (L"SublayerWeight", FWW_SUBLAYER, NULL);
-
-			if (!config.is_filterstemporary)
-				sublayer.flags = FWPM_SUBLAYER_FLAG_PERSISTENT;
-
-			status = FwpmSubLayerAdd0 (engine_handle, &sublayer, NULL);
-
-			if (status != ERROR_SUCCESS && status != FWP_E_ALREADY_EXISTS)
-			{
-				if (is_intransact)
-				{
-					FwpmTransactionAbort0 (engine_handle);
-
-					is_intransact = FALSE;
-				}
-
-				_r_log (LOG_LEVEL_ERROR, &GUID_TrayIcon, L"FwpmSubLayerAdd0", NULL, status);
-
-				is_success = FALSE;
-
-				goto CleanupExit;
-			}
-			else
-			{
-				is_sublayerexist = TRUE;
-			}
+			goto CleanupExit;
 		}
 
-		if (is_intransact)
+		if (!_wfp_transact_commit (engine_handle, DBG_ARG))
 		{
-			if (!_wfp_transact_commit (engine_handle, DBG_ARG))
-				is_success = FALSE;
+			is_success = FALSE;
+
+			goto CleanupExit;
 		}
 	}
 
@@ -350,10 +343,7 @@ BOOLEAN _wfp_initialize (
 		}
 
 		if (config.is_neteventset)
-		{
 			_wfp_logsetoption (engine_handle);
-			_wfp_logsubscribe (hwnd, engine_handle);
-		}
 	}
 
 	// enables inbound or forward packet queuing independently. when enabled, the system is able to evenly distribute cpu load to multiple cpus for site-to-site ipsec tunnel scenarios. (win8+)
@@ -372,227 +362,12 @@ BOOLEAN _wfp_initialize (
 
 CleanupExit:
 
-	_r_queuedlock_releaseshared (&lock_transaction);
+	_r_queuedlock_releaseexclusive (&lock_transaction);
+
+	if (is_success && config.is_neteventset)
+		_wfp_logsubscribe (hwnd, engine_handle);
 
 	return is_success;
-}
-
-VOID _wfp_uninitialize (
-	_In_ HANDLE engine_handle,
-	_In_ BOOLEAN is_full
-)
-{
-	PR_ARRAY callouts;
-	PR_STRING string;
-	FWP_VALUE0 val;
-	LPCGUID guid;
-	BOOLEAN is_intransact;
-	ULONG status;
-
-	_r_queuedlock_acquireshared (&lock_transaction);
-
-	// dropped packets logging (win7+)
-	if (config.is_neteventset)
-		_wfp_logunsubscribe (engine_handle);
-
-	if (!config.is_neteventenabled && config.is_neteventset)
-	{
-		RtlZeroMemory (&val, sizeof (FWP_VALUE0));
-
-		val.type = FWP_UINT32;
-		val.uint32 = FALSE;
-
-		status = FwpmEngineSetOption0 (engine_handle, FWPM_ENGINE_COLLECT_NET_EVENTS, &val);
-
-		if (status == ERROR_SUCCESS)
-			config.is_neteventset = FALSE;
-	}
-
-	if (is_full)
-	{
-		_app_setprovidersecurity (engine_handle, &GUID_WfpProvider, FALSE);
-		_app_setsublayersecurity (engine_handle, &GUID_WfpSublayer, FALSE);
-
-		status = _wfp_dumpcallouts (engine_handle, &GUID_WfpProvider, &callouts);
-
-		if (status == ERROR_SUCCESS)
-		{
-			for (ULONG_PTR i = 0; i < _r_obj_getarraysize (callouts); i++)
-			{
-				guid = (LPCGUID)_r_obj_getarrayitem (callouts, i);
-
-				if (guid)
-					_app_setcalloutsecurity (engine_handle, guid, FALSE);
-			}
-		}
-
-		is_intransact = _wfp_transact_start (engine_handle, DBG_ARG);
-
-		// destroy callouts (deprecated)
-		if (callouts)
-		{
-			for (ULONG_PTR i = 0; i < _r_obj_getarraysize (callouts); i++)
-			{
-				guid = (LPCGUID)_r_obj_getarrayitem (callouts, i);
-
-				if (!guid)
-					continue;
-
-				status = FwpmCalloutDeleteByKey0 (engine_handle, guid);
-
-				if (status != ERROR_SUCCESS && status != FWP_E_CALLOUT_NOT_FOUND)
-				{
-					_r_str_fromguid (&string, guid, TRUE);
-
-					_r_log (LOG_LEVEL_ERROR, &GUID_TrayIcon, L"FwpmCalloutDeleteByKey0", _r_obj_getstringordefault (string, L"<unknown callout>"), status);
-
-					if (string)
-						_r_obj_dereference (string);
-				}
-			}
-		}
-
-		// destroy sublayer
-		status = FwpmSubLayerDeleteByKey0 (engine_handle, &GUID_WfpSublayer);
-
-		if (status != ERROR_SUCCESS && status != FWP_E_SUBLAYER_NOT_FOUND)
-			_r_log (LOG_LEVEL_ERROR, &GUID_TrayIcon, L"FwpmSubLayerDeleteByKey0", NULL, status);
-
-		// destroy provider
-		status = FwpmProviderDeleteByKey0 (engine_handle, &GUID_WfpProvider);
-
-		if (status != ERROR_SUCCESS && status != FWP_E_PROVIDER_NOT_FOUND)
-			_r_log (LOG_LEVEL_ERROR, &GUID_TrayIcon, L"FwpmProviderDeleteByKey0", NULL, status);
-
-		if (is_intransact)
-			_wfp_transact_commit (engine_handle, DBG_ARG);
-
-		if (callouts)
-			_r_obj_dereference (callouts);
-	}
-
-	_r_queuedlock_releaseshared (&lock_transaction);
-}
-
-VOID _wfp_installfilters (
-	_In_ HANDLE engine_handle
-)
-{
-	PITEM_APP ptr_app = NULL;
-	PITEM_RULE ptr_rule;
-	PR_ARRAY guids;
-	PR_LIST rules;
-	LPCGUID guid;
-	ULONG_PTR enum_key = 0;
-	BOOLEAN is_intransact;
-	ULONG status;
-
-	// set security information
-	_app_setprovidersecurity (engine_handle, &GUID_WfpProvider, FALSE);
-	_app_setsublayersecurity (engine_handle, &GUID_WfpSublayer, FALSE);
-
-	_wfp_clearfilter_ids ();
-
-	_r_queuedlock_acquireshared (&lock_transaction);
-
-	status = _wfp_dumpfilters (engine_handle, &GUID_WfpProvider, &guids);
-
-	// restore filters security
-	if (status == ERROR_SUCCESS)
-	{
-		for (ULONG_PTR i = 0; i < _r_obj_getarraysize (guids); i++)
-		{
-			guid = (LPCGUID)_r_obj_getarrayitem (guids, i);
-
-			if (guid)
-				_app_setfiltersecurity (engine_handle, guid, FALSE, DBG_ARG);
-		}
-	}
-
-	is_intransact = _wfp_transact_start (engine_handle, DBG_ARG);
-
-	// destroy all filters
-	if (status == ERROR_SUCCESS)
-	{
-		for (ULONG_PTR i = 0; i < _r_obj_getarraysize (guids); i++)
-		{
-			guid = (LPCGUID)_r_obj_getarrayitem (guids, i);
-
-			if (guid)
-				_wfp_deletefilter (engine_handle, guid, DBG_ARG);
-		}
-
-		_r_obj_dereference (guids);
-	}
-
-	rules = _r_obj_createlist (0x10, &_r_obj_dereference);
-
-	// apply apps rules
-	_r_queuedlock_acquireshared (&lock_apps);
-
-	while (_r_obj_enumhashtablepointer (apps_table, (PVOID_PTR)&ptr_app, NULL, &enum_key))
-	{
-		if (!!ptr_app->is_enabled)
-			_r_obj_addlistitem (rules, _r_obj_reference (ptr_app), NULL);
-	}
-
-	_r_queuedlock_releaseshared (&lock_apps);
-
-	if (!_r_obj_isempty2 (rules))
-	{
-		_wfp_createappfilters (engine_handle, rules, DBG_ARG, is_intransact);
-
-		_r_obj_clearlist (rules);
-	}
-
-	// apply blocklist/system/user rules
-	_r_queuedlock_acquireshared (&lock_rules);
-
-	for (ULONG_PTR i = 0; i < _r_obj_getlistsize (rules_list); i++)
-	{
-		ptr_rule = (PITEM_RULE)_r_obj_getlistitem (rules_list, i);
-
-		if (ptr_rule && !!ptr_rule->is_enabled)
-			_r_obj_addlistitem (rules, _r_obj_reference (ptr_rule), NULL);
-	}
-
-	_r_queuedlock_releaseshared (&lock_rules);
-
-	if (!_r_obj_isempty2 (rules))
-	{
-		_wfp_createrulefilters (engine_handle, rules, DBG_ARG, is_intransact);
-
-		_r_obj_clearlist (rules);
-	}
-
-	// apply internal rules
-	_wfp_createglobalfilters (engine_handle, DBG_ARG, is_intransact);
-
-	if (is_intransact)
-		_wfp_transact_commit (engine_handle, DBG_ARG);
-
-	// secure filters
-	status = _wfp_dumpfilters (engine_handle, &GUID_WfpProvider, &guids);
-
-	if (status == ERROR_SUCCESS)
-	{
-		for (ULONG_PTR i = 0; i < _r_obj_getarraysize (guids); i++)
-		{
-			guid = (LPCGUID)_r_obj_getarrayitem (guids, i);
-
-			if (guid)
-				_app_setfiltersecurity (engine_handle, guid, TRUE, DBG_ARG);
-		}
-
-		_r_obj_dereference (guids);
-	}
-
-	_app_setprovidersecurity (engine_handle, &GUID_WfpProvider, TRUE);
-	_app_setsublayersecurity (engine_handle, &GUID_WfpSublayer, TRUE);
-
-	_r_queuedlock_releaseshared (&lock_transaction);
-
-	_r_obj_dereference (rules);
 }
 
 BOOLEAN _wfp_transact_start (
@@ -604,9 +379,6 @@ BOOLEAN _wfp_transact_start (
 	ULONG status;
 
 	status = FwpmTransactionBegin0 (engine_handle, 0);
-
-	if (status == FWP_E_TXN_IN_PROGRESS)
-		return FALSE;
 
 	if (status != ERROR_SUCCESS)
 	{
@@ -848,74 +620,80 @@ VOID _wfp_clearfilter_ids ()
 	_r_queuedlock_releaseshared (&lock_rules);
 }
 
-VOID _wfp_destroyfilters (
-	_In_ HANDLE engine_handle
+static VOID _wfp_securefilterarray (
+	_In_ HANDLE engine_handle,
+	_In_ PR_ARRAY guids,
+	_In_ BOOLEAN is_secure,
+	_In_ LPCWSTR file_name,
+	_In_ ULONG line
 )
 {
-	PR_ARRAY guids;
-	ULONG status;
-
-	_wfp_clearfilter_ids ();
-
-	// destroy all filters
-	_r_queuedlock_acquireshared (&lock_transaction);
-	status = _wfp_dumpfilters (engine_handle, &GUID_WfpProvider, &guids);
-	_r_queuedlock_releaseshared (&lock_transaction);
-
-	if (status != ERROR_SUCCESS)
-		return;
-
-	_wfp_destroyfilters_array (engine_handle, guids, DBG_ARG);
-
-	_r_obj_dereference (guids);
+	for (ULONG_PTR i = 0; i < _r_obj_getarraysize (guids); i++)
+		_app_setfiltersecurity (engine_handle, (LPCGUID)_r_obj_getarrayitem (guids, i), is_secure, DBG_ARG_VAR);
 }
 
-VOID _wfp_destroyfilters_array (
+static BOOLEAN _wfp_deletefilterarray (
+	_In_ HANDLE engine_handle,
+	_In_ PR_ARRAY guids,
+	_In_ LPCWSTR file_name,
+	_In_ ULONG line
+)
+{
+	for (ULONG_PTR i = 0; i < _r_obj_getarraysize (guids); i++)
+	{
+		if (!_wfp_deletefilter (engine_handle, (LPCGUID)_r_obj_getarrayitem (guids, i), DBG_ARG_VAR))
+			return FALSE;
+	}
+
+	return TRUE;
+}
+
+BOOLEAN _wfp_destroyfilters_array (
 	_In_ HANDLE engine_handle,
 	_Inout_ PR_ARRAY guids,
 	_In_ LPCWSTR file_name,
 	_In_ ULONG line
 )
 {
-	LPCGUID guid;
-	BOOLEAN is_enabled, is_intransact;
+	BOOLEAN is_success = TRUE;
 
-	if (_r_obj_isempty2 (guids))
-		return;
+	_r_queuedlock_acquireexclusive (&lock_transaction);
 
-	is_enabled = _app_initinterfacestate (_r_app_gethwnd (), FALSE);
-
-	_r_queuedlock_acquireshared (&lock_transaction);
-
-	for (ULONG_PTR i = 0; i < _r_obj_getarraysize (guids); i++)
+	if (!_r_obj_isempty (guids))
 	{
-		guid = (LPCGUID)_r_obj_getarrayitem (guids, i);
+		_wfp_securefilterarray (engine_handle, guids, FALSE, DBG_ARG_VAR);
 
-		if (guid)
-			_app_setfiltersecurity (engine_handle, guid, FALSE, DBG_ARG_VAR);
+		is_success = _wfp_transact_start (engine_handle, DBG_ARG_VAR);
+
+		if (is_success)
+		{
+			if (_wfp_deletefilterarray (engine_handle, guids, DBG_ARG_VAR))
+			{
+				is_success = _wfp_transact_commit (engine_handle, DBG_ARG_VAR);
+			}
+			else
+			{
+				FwpmTransactionAbort0 (engine_handle);
+				is_success = FALSE;
+			}
+		}
+
+		if (is_success)
+		{
+			_r_obj_cleararray (guids);
+		}
+		else
+		{
+			_wfp_securefilterarray (engine_handle, guids, TRUE, DBG_ARG_VAR);
+		}
 	}
 
-	is_intransact = _wfp_transact_start (engine_handle, DBG_ARG_VAR);
+	_r_queuedlock_releaseexclusive (&lock_transaction);
 
-	for (ULONG_PTR i = 0; i < _r_obj_getarraysize (guids); i++)
-	{
-		guid = (LPCGUID)_r_obj_getarrayitem (guids, i);
-
-		if (guid)
-			_wfp_deletefilter (engine_handle, guid, DBG_ARG_VAR);
-	}
-
-	if (is_intransact)
-		_wfp_transact_commit (engine_handle, DBG_ARG_VAR);
-
-	_r_queuedlock_releaseshared (&lock_transaction);
-
-	_app_restoreinterfacestate (_r_app_gethwnd (), is_enabled);
-
-	_r_obj_cleararray (guids);
+	return is_success;
 }
 
-BOOLEAN _wfp_createrulefilter (
+static ULONG _wfp_createrulefilter (
 	_In_ HANDLE engine_handle,
 	_In_ ENUM_TYPE_DATA filter_type,
 	_In_opt_ LPCWSTR filter_name,
@@ -929,33 +707,33 @@ BOOLEAN _wfp_createrulefilter (
 	_Inout_opt_ PR_ARRAY guids
 )
 {
-	FWP_V4_ADDR_AND_MASK fwp_addr4_and_mask1, fwp_addr4_and_mask2;
-	FWP_V6_ADDR_AND_MASK fwp_addr6_and_mask1, fwp_addr6_and_mask2;
 	PCR_STRINGREF rules[] = {rule_remote, rule_local};
 	FWPM_FILTER_CONDITION0 fwfc[0x08] = {0};
-	FWP_RANGE0 fwp_range1, fwp_range2;
 	FWP_BYTE_BLOB *byte_blob = NULL;
 	PITEM_APP ptr_app = NULL;
 	FWP_DIRECTION direction;
-	ITEM_ADDRESS address;
-	ADDRESS_FAMILY af;
+	ITEM_ADDRESS addresses[RTL_NUMBER_OF (rules)];
+	PITEM_ADDRESS address;
+	ADDRESS_FAMILY af, requested_af, address_af;
 	UINT32 count = 0;
 	UINT8 protocol;
-	BOOLEAN is_success = FALSE;
+	ULONG result = ERROR_INVALID_DATA;
 	NTSTATUS status;
 
 	if (filter_config)
 	{
 		direction = filter_config->direction;
 		protocol = filter_config->protocol;
-		af = filter_config->af;
+		requested_af = filter_config->af;
 	}
 	else
 	{
 		direction = FWP_DIRECTION_MAX;
 		protocol = 0;
-		af = AF_UNSPEC;
+		requested_af = AF_UNSPEC;
 	}
+
+	af = AF_UNSPEC;
 
 	// set path condition
 	if (app_hash)
@@ -965,6 +743,8 @@ BOOLEAN _wfp_createrulefilter (
 		if (!ptr_app)
 		{
 			_r_log_v (LOG_LEVEL_WARNING, NULL, TEXT (__FUNCTION__), STATUS_NOT_FOUND, L"App \"%" TEXT (PR_ULONG) L"\" was not found!", app_hash);
+
+			result = ERROR_NOT_FOUND;
 
 			goto CleanupExit;
 		}
@@ -986,6 +766,8 @@ BOOLEAN _wfp_createrulefilter (
 			{
 				_r_log (LOG_LEVEL_ERROR, NULL, TEXT (__FUNCTION__), _r_obj_getstring (ptr_app->original_path), STATUS_NOT_FOUND);
 
+				result = ERROR_NOT_FOUND;
+
 				goto CleanupExit;
 			}
 		}
@@ -1005,6 +787,8 @@ BOOLEAN _wfp_createrulefilter (
 			else
 			{
 				_r_log (LOG_LEVEL_ERROR, NULL, TEXT (__FUNCTION__), _r_obj_getstring (ptr_app->original_path), STATUS_NOT_FOUND);
+
+				result = ERROR_NOT_FOUND;
 
 				goto CleanupExit;
 			}
@@ -1028,149 +812,110 @@ BOOLEAN _wfp_createrulefilter (
 				if (status != STATUS_OBJECT_NAME_NOT_FOUND && status != STATUS_OBJECT_PATH_NOT_FOUND)
 					_r_log (LOG_LEVEL_ERROR, NULL, L"FwpmGetAppIdFromFileName", _r_obj_getstring (ptr_app->original_path), status);
 
+				result = ERROR_NOT_FOUND;
+
 				goto CleanupExit;
 			}
 		}
 	}
 
-	// set ip/port condition
+	// Keep each endpoint's address and any IPv6 range bounds alive until WFP copies them.
 	for (ULONG_PTR i = 0; i < RTL_NUMBER_OF (rules); i++)
 	{
 		if (_r_obj_isstringempty (rules[i]))
 			continue;
 
-		if (!_app_parserulestring (rules[i], &address))
+		address = &addresses[i];
+
+		if (!_app_parserulestring (rules[i], address))
 			goto CleanupExit;
 
-		if (address.is_range)
+		if (address->type == DATA_TYPE_IP)
 		{
-			if (address.type == DATA_TYPE_IP)
+			if (address->format == NET_ADDRESS_IPV4)
 			{
-				if (address.format == NET_ADDRESS_IPV4)
-				{
-					af = AF_INET;
-				}
-				else if (address.format == NET_ADDRESS_IPV6)
-				{
-					af = AF_INET6;
-				}
-				else
-				{
-					goto CleanupExit; // unknown address family
-				}
+				address_af = AF_INET;
 			}
-
-			if (address.type == DATA_TYPE_PORT)
+			else if (address->format == NET_ADDRESS_IPV6)
 			{
-				fwfc[count].fieldKey = (i == 0) ? FWPM_CONDITION_IP_REMOTE_PORT : FWPM_CONDITION_IP_LOCAL_PORT;
-			}
-			else
-			{
-				fwfc[count].fieldKey = (i == 0) ? FWPM_CONDITION_IP_REMOTE_ADDRESS : FWPM_CONDITION_IP_LOCAL_ADDRESS;
-			}
-
-			fwfc[count].matchType = FWP_MATCH_RANGE;
-			fwfc[count].conditionValue.type = FWP_RANGE_TYPE;
-
-			if (i == 0)
-			{
-				fwp_range1 = address.range;
-
-				fwfc[count].conditionValue.rangeValue = &fwp_range1;
-			}
-			else
-			{
-				fwp_range2 = address.range;
-
-				fwfc[count].conditionValue.rangeValue = &fwp_range2;
-			}
-
-			count += 1;
-		}
-		else
-		{
-			if (address.type == DATA_TYPE_PORT)
-			{
-				fwfc[count].fieldKey = (i == 0) ? FWPM_CONDITION_IP_REMOTE_PORT : FWPM_CONDITION_IP_LOCAL_PORT;
-				fwfc[count].matchType = FWP_MATCH_EQUAL;
-				fwfc[count].conditionValue.type = FWP_UINT16;
-				fwfc[count].conditionValue.uint16 = address.port;
-
-				count += 1;
-			}
-			else if (address.type == DATA_TYPE_IP)
-			{
-				fwfc[count].fieldKey = (i == 0) ? FWPM_CONDITION_IP_REMOTE_ADDRESS : FWPM_CONDITION_IP_LOCAL_ADDRESS;
-				fwfc[count].matchType = FWP_MATCH_EQUAL;
-
-				if (address.format == NET_ADDRESS_IPV4)
-				{
-					af = AF_INET;
-
-					fwfc[count].conditionValue.type = FWP_V4_ADDR_MASK;
-					//fwfc[count].conditionValue.v4AddrMask = &address.addr4;
-
-					if (i == 0)
-					{
-						fwp_addr4_and_mask1 = address.addr4;
-
-						fwfc[count].conditionValue.v4AddrMask = &fwp_addr4_and_mask1;
-					}
-					else
-					{
-						fwp_addr4_and_mask2 = address.addr4;
-
-						fwfc[count].conditionValue.v4AddrMask = &fwp_addr4_and_mask2;
-					}
-
-					count += 1;
-				}
-				else if (address.format == NET_ADDRESS_IPV6)
-				{
-					af = AF_INET6;
-
-					fwfc[count].conditionValue.type = FWP_V6_ADDR_MASK;
-					//fwfc[count].conditionValue.v6AddrMask = &address.addr6;
-
-					if (i == 0)
-					{
-						fwp_addr6_and_mask1 = address.addr6;
-
-						fwfc[count].conditionValue.v6AddrMask = &fwp_addr6_and_mask1;
-					}
-					else
-					{
-						fwp_addr6_and_mask2 = address.addr6;
-
-						fwfc[count].conditionValue.v6AddrMask = &fwp_addr6_and_mask2;
-					}
-
-					count += 1;
-				}
-				else
-				{
-					goto CleanupExit; // unknown address family
-				}
+				address_af = AF_INET6;
 			}
 			else
 			{
 				goto CleanupExit;
 			}
+
+			if (af != AF_UNSPEC && af != address_af)
+				goto CleanupExit;
+
+			af = address_af;
+			fwfc[count].fieldKey = (i == 0) ? FWPM_CONDITION_IP_REMOTE_ADDRESS : FWPM_CONDITION_IP_LOCAL_ADDRESS;
+		}
+		else if (address->type == DATA_TYPE_PORT)
+		{
+			fwfc[count].fieldKey = (i == 0) ? FWPM_CONDITION_IP_REMOTE_PORT : FWPM_CONDITION_IP_LOCAL_PORT;
+		}
+		else
+		{
+			goto CleanupExit;
 		}
 
-		// set port if available
-		if (address.type == DATA_TYPE_IP)
+		if (address->is_range)
 		{
-			if (address.port)
-			{
-				fwfc[count].fieldKey = (i == 0) ? FWPM_CONDITION_IP_REMOTE_PORT : FWPM_CONDITION_IP_LOCAL_PORT;
-				fwfc[count].matchType = FWP_MATCH_EQUAL;
-				fwfc[count].conditionValue.type = FWP_UINT16;
-				fwfc[count].conditionValue.uint16 = address.port;
+			fwfc[count].matchType = FWP_MATCH_RANGE;
+			fwfc[count].conditionValue.type = FWP_RANGE_TYPE;
+			fwfc[count].conditionValue.rangeValue = &address->range;
+		}
+		else
+		{
+			fwfc[count].matchType = FWP_MATCH_EQUAL;
 
-				count += 1;
+			if (address->type == DATA_TYPE_PORT)
+			{
+				fwfc[count].conditionValue.type = FWP_UINT16;
+				fwfc[count].conditionValue.uint16 = address->port;
+			}
+			else if (af == AF_INET)
+			{
+				fwfc[count].conditionValue.type = FWP_V4_ADDR_MASK;
+				fwfc[count].conditionValue.v4AddrMask = &address->addr4;
+			}
+			else
+			{
+				fwfc[count].conditionValue.type = FWP_V6_ADDR_MASK;
+				fwfc[count].conditionValue.v6AddrMask = &address->addr6;
 			}
 		}
+
+		count += 1;
+
+		if (address->type == DATA_TYPE_IP && address->port)
+		{
+			fwfc[count].fieldKey = (i == 0) ? FWPM_CONDITION_IP_REMOTE_PORT : FWPM_CONDITION_IP_LOCAL_PORT;
+			fwfc[count].matchType = FWP_MATCH_EQUAL;
+			fwfc[count].conditionValue.type = FWP_UINT16;
+			fwfc[count].conditionValue.uint16 = address->port;
+
+			count += 1;
+		}
+	}
+
+	if (requested_af != AF_UNSPEC)
+	{
+		if (af != AF_UNSPEC && af != requested_af)
+		{
+			result = ERROR_NOT_SUPPORTED;
+
+			goto CleanupExit;
+		}
+
+		af = requested_af;
+	}
+
+	if ((direction != FWP_DIRECTION_OUTBOUND && direction != FWP_DIRECTION_INBOUND && direction != FWP_DIRECTION_MAX) ||
+		(af != AF_UNSPEC && af != AF_INET && af != AF_INET6))
+	{
+		goto CleanupExit;
 	}
 
 	// set protocol condition
@@ -1184,27 +929,25 @@ BOOLEAN _wfp_createrulefilter (
 		count += 1;
 	}
 
-	// create outbound layer filter
+	result = ERROR_SUCCESS;
+
 	if (direction == FWP_DIRECTION_OUTBOUND || direction == FWP_DIRECTION_MAX)
 	{
 		if (af == AF_INET || af == AF_UNSPEC)
-			_wfp_createfilter (engine_handle, filter_type, filter_name, fwfc, count, &FWPM_LAYER_ALE_AUTH_CONNECT_V4, NULL, weight, action, flags, guids);
+			result = _wfp_createfilter (engine_handle, filter_type, filter_name, fwfc, count, &FWPM_LAYER_ALE_AUTH_CONNECT_V4, NULL, weight, action, flags, guids);
 
-		if (af == AF_INET6 || af == AF_UNSPEC)
-			_wfp_createfilter (engine_handle, filter_type, filter_name, fwfc, count, &FWPM_LAYER_ALE_AUTH_CONNECT_V6, NULL, weight, action, flags, guids);
+		if (result == ERROR_SUCCESS && (af == AF_INET6 || af == AF_UNSPEC))
+			result = _wfp_createfilter (engine_handle, filter_type, filter_name, fwfc, count, &FWPM_LAYER_ALE_AUTH_CONNECT_V6, NULL, weight, action, flags, guids);
 	}
 
-	// create inbound layer filter
-	if (direction == FWP_DIRECTION_INBOUND || direction == FWP_DIRECTION_MAX)
+	if (result == ERROR_SUCCESS && (direction == FWP_DIRECTION_INBOUND || direction == FWP_DIRECTION_MAX))
 	{
 		if (af == AF_INET || af == AF_UNSPEC)
-			_wfp_createfilter (engine_handle, filter_type, filter_name, fwfc, count, &FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, NULL, weight, action, flags, guids);
+			result = _wfp_createfilter (engine_handle, filter_type, filter_name, fwfc, count, &FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, NULL, weight, action, flags, guids);
 
-		if (af == AF_INET6 || af == AF_UNSPEC)
-			_wfp_createfilter (engine_handle, filter_type, filter_name, fwfc, count, &FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, NULL, weight, action, flags, guids);
+		if (result == ERROR_SUCCESS && (af == AF_INET6 || af == AF_UNSPEC))
+			result = _wfp_createfilter (engine_handle, filter_type, filter_name, fwfc, count, &FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, NULL, weight, action, flags, guids);
 	}
-
-	is_success = TRUE;
 
 CleanupExit:
 
@@ -1214,302 +957,150 @@ CleanupExit:
 	if (ptr_app)
 		_r_obj_dereference (ptr_app);
 
-	return is_success;
+	return result;
 }
 
-BOOLEAN _wfp_createrulefilters (
+static ULONG _wfp_buildrulefilters (
 	_In_ HANDLE engine_handle,
-	_In_ PR_LIST rules,
-	_In_ LPCWSTR file_name,
-	_In_ ULONG line,
-	_In_ BOOLEAN is_intransact
+	_In_ PITEM_RULE ptr_rule,
+	_Inout_ PR_ARRAY guids
 )
 {
 	R_STRINGREF local_remaining_part, remote_remaining_part, rule_local_part, rule_remote_part;
-	PITEM_RULE ptr_rule;
 	LPCWSTR rule_name;
-	PR_ARRAY guids;
-	LPCGUID guid;
 	ULONG_PTR enum_key;
 	ULONG hash_code;
-	BOOLEAN is_enabled;
+	ULONG status;
+	BOOLEAN is_added = FALSE, is_unavailable = FALSE;
 
-	if (_r_obj_isempty2 (rules))
-		return FALSE;
+	if (!ptr_rule->is_enabled)
+		return ERROR_SUCCESS;
 
-	is_enabled = _app_initinterfacestate (_r_app_gethwnd (), FALSE);
+	rule_name = _r_obj_getstring (ptr_rule->name);
 
-	if (!is_intransact && _wfp_isfiltersapplying ())
-		is_intransact = TRUE;
-
-	guids = _r_obj_createarray (sizeof (GUID), 0x10, NULL);
-
-	if (!is_intransact)
+	if (!_r_obj_isstringempty (ptr_rule->rule_remote))
 	{
-		for (ULONG_PTR i = 0; i < _r_obj_getlistsize (rules); i++)
-		{
-			ptr_rule = (PITEM_RULE)_r_obj_getlistitem (rules, i);
-
-			if (!ptr_rule)
-				continue;
-
-			if (!_r_obj_isempty2 (ptr_rule->guids))
-			{
-				_r_obj_addarrayitems (guids, ptr_rule->guids->items, ptr_rule->guids->count);
-
-				_r_obj_cleararray (ptr_rule->guids);
-			}
-		}
-
-		if (!_r_obj_isempty2 (guids))
-		{
-			for (ULONG_PTR i = 0; i < _r_obj_getarraysize (guids); i++)
-			{
-				guid = (LPCGUID)_r_obj_getarrayitem (guids, i);
-
-				if (guid)
-					_app_setfiltersecurity (engine_handle, guid, FALSE, DBG_ARG_VAR);
-			}
-		}
-
-		_r_queuedlock_acquireshared (&lock_transaction);
-
-		is_intransact = !_wfp_transact_start (engine_handle, DBG_ARG_VAR);
+		_r_str_splitatchar (&ptr_rule->rule_remote->sr, DIVIDER_RULE[0], &rule_remote_part, &remote_remaining_part);
+	}
+	else
+	{
+		_r_obj_initializestringrefempty (&remote_remaining_part);
+		_r_obj_initializestringrefempty (&rule_remote_part);
 	}
 
-	if (!_r_obj_isempty2 (guids))
+	if (!_r_obj_isstringempty (ptr_rule->rule_local))
 	{
-		for (ULONG_PTR i = 0; i < _r_obj_getarraysize (guids); i++)
-		{
-			guid = (LPCGUID)_r_obj_getarrayitem (guids, i);
-
-			if (guid)
-				_wfp_deletefilter (engine_handle, guid, DBG_ARG_VAR);
-		}
+		_r_str_splitatchar (&ptr_rule->rule_local->sr, DIVIDER_RULE[0], &rule_local_part, &local_remaining_part);
+	}
+	else
+	{
+		_r_obj_initializestringrefempty (&local_remaining_part);
+		_r_obj_initializestringrefempty (&rule_local_part);
 	}
 
-	for (ULONG_PTR i = 0; i < _r_obj_getlistsize (rules); i++)
+	while (TRUE)
 	{
-		ptr_rule = (PITEM_RULE)_r_obj_getlistitem (rules, i);
-
-		if (!ptr_rule)
-			continue;
-
-		ptr_rule->is_haveerrors = FALSE;
-
-		_r_obj_cleararray (ptr_rule->guids);
-
-		if (!ptr_rule->is_enabled)
-			continue;
-
-		rule_name = _r_obj_getstring (ptr_rule->name);
-
-		if (!_r_obj_isstringempty (ptr_rule->rule_remote))
+		if ((!_r_obj_isstringempty (ptr_rule->rule_remote) && rule_remote_part.length == 0) ||
+			(!_r_obj_isstringempty (ptr_rule->rule_local) && rule_local_part.length == 0))
 		{
-			_r_str_splitatchar (&ptr_rule->rule_remote->sr, DIVIDER_RULE[0], &rule_remote_part, &remote_remaining_part);
-		}
-		else
-		{
-			_r_obj_initializestringrefempty (&remote_remaining_part);
-			_r_obj_initializestringrefempty (&rule_remote_part);
+			return ERROR_INVALID_DATA;
 		}
 
-		if (!_r_obj_isstringempty (ptr_rule->rule_local))
+		// apply rules for kernel drivers (System)
+		if (ptr_rule->is_fordriver)
 		{
-			_r_str_splitatchar (&ptr_rule->rule_local->sr, DIVIDER_RULE[0], &rule_local_part, &local_remaining_part);
-		}
-		else
-		{
-			_r_obj_initializestringrefempty (&local_remaining_part);
-			_r_obj_initializestringrefempty (&rule_local_part);
+			status = _wfp_createrulefilter (engine_handle, ptr_rule->type, rule_name, config.ntoskrnl_hash, &ptr_rule->config, &rule_remote_part, &rule_local_part, ptr_rule->weight, ptr_rule->action, 0, guids);
+
+			if (status == ERROR_SUCCESS)
+				is_added = TRUE;
+			else if (status == ERROR_NOT_FOUND)
+				is_unavailable = TRUE;
+			else if (status != ERROR_NOT_SUPPORTED)
+				return status;
 		}
 
-		while (TRUE)
+		// apply rules for service host (svchost)
+		if (ptr_rule->is_forservice)
 		{
-			// apply rules for kernel drivers (System)
-			if (ptr_rule->is_fordriver)
+			status = _wfp_createrulefilter (engine_handle, ptr_rule->type, rule_name, config.svchost_hash, &ptr_rule->config, &rule_remote_part, &rule_local_part, ptr_rule->weight, ptr_rule->action, 0, guids);
+
+			if (status == ERROR_SUCCESS)
+				is_added = TRUE;
+			else if (status == ERROR_NOT_FOUND)
+				is_unavailable = TRUE;
+			else if (status != ERROR_NOT_SUPPORTED)
+				return status;
+		}
+
+		if (!_r_obj_isempty (ptr_rule->apps))
+		{
+			enum_key = 0;
+
+			while (_r_obj_enumhashtable (ptr_rule->apps, NULL, &hash_code, &enum_key))
 			{
-				if (!_wfp_createrulefilter (engine_handle, ptr_rule->type, rule_name, config.ntoskrnl_hash, &ptr_rule->config, &rule_remote_part, &rule_local_part, ptr_rule->weight, ptr_rule->action, 0, ptr_rule->guids))
-					ptr_rule->is_haveerrors = TRUE;
+				if ((ptr_rule->is_fordriver || ptr_rule->is_forservice) && _app_issystemhash (hash_code))
+					continue;
+
+				status = _wfp_createrulefilter (engine_handle, ptr_rule->type, rule_name, hash_code, &ptr_rule->config, &rule_remote_part, &rule_local_part, ptr_rule->weight, ptr_rule->action, 0, guids);
+
+				if (status == ERROR_SUCCESS)
+					is_added = TRUE;
+				else if (status == ERROR_NOT_FOUND)
+					is_unavailable = TRUE;
+				else if (status != ERROR_NOT_SUPPORTED)
+					return status;
 			}
-
-			// apply rules for service host (svchost)
-			if (ptr_rule->is_forservice)
-			{
-				if (!_wfp_createrulefilter (engine_handle, ptr_rule->type, rule_name, config.svchost_hash, &ptr_rule->config, &rule_remote_part, &rule_local_part, ptr_rule->weight, ptr_rule->action, 0, ptr_rule->guids))
-					ptr_rule->is_haveerrors = TRUE;
-			}
-
-			if (!_r_obj_isempty (ptr_rule->apps))
-			{
-				enum_key = 0;
-
-				while (_r_obj_enumhashtable (ptr_rule->apps, NULL, &hash_code, &enum_key))
-				{
-					if ((ptr_rule->is_fordriver || ptr_rule->is_forservice) && _app_issystemhash (hash_code))
-						continue;
-
-					if (!_wfp_createrulefilter (engine_handle, ptr_rule->type, rule_name, hash_code, &ptr_rule->config, &rule_remote_part, &rule_local_part, ptr_rule->weight, ptr_rule->action, 0, ptr_rule->guids))
-						ptr_rule->is_haveerrors = TRUE;
-				}
-			}
-			else
-			{
-				if (!_wfp_createrulefilter (engine_handle, ptr_rule->type, rule_name, 0, &ptr_rule->config, &rule_remote_part, &rule_local_part, ptr_rule->weight, ptr_rule->action, 0, ptr_rule->guids))
-					ptr_rule->is_haveerrors = TRUE;
-			}
-
-			if (remote_remaining_part.length == 0 && local_remaining_part.length == 0)
-				break;
-
-			if (remote_remaining_part.length != 0)
-				_r_str_splitatchar (&remote_remaining_part, DIVIDER_RULE[0], &rule_remote_part, &remote_remaining_part);
-
-			if (local_remaining_part.length != 0)
-				_r_str_splitatchar (&local_remaining_part, DIVIDER_RULE[0], &rule_local_part, &local_remaining_part);
 		}
+		else if (!ptr_rule->is_fordriver && !ptr_rule->is_forservice)
+		{
+			status = _wfp_createrulefilter (engine_handle, ptr_rule->type, rule_name, 0, &ptr_rule->config, &rule_remote_part, &rule_local_part, ptr_rule->weight, ptr_rule->action, 0, guids);
+
+			if (status == ERROR_SUCCESS)
+				is_added = TRUE;
+			else if (status == ERROR_NOT_FOUND)
+				is_unavailable = TRUE;
+			else if (status != ERROR_NOT_SUPPORTED)
+				return status;
+		}
+
+		if (remote_remaining_part.length == 0 && local_remaining_part.length == 0)
+			break;
+
+		if (remote_remaining_part.length != 0)
+			_r_str_splitatchar (&remote_remaining_part, DIVIDER_RULE[0], &rule_remote_part, &remote_remaining_part);
+
+		if (local_remaining_part.length != 0)
+			_r_str_splitatchar (&local_remaining_part, DIVIDER_RULE[0], &rule_local_part, &local_remaining_part);
 	}
 
-	if (!is_intransact)
-	{
-		_wfp_transact_commit (engine_handle, DBG_ARG_VAR);
-
-		for (ULONG_PTR i = 0; i < _r_obj_getlistsize (rules); i++)
-		{
-			ptr_rule = (PITEM_RULE)_r_obj_getlistitem (rules, i);
-
-			if (ptr_rule && !!ptr_rule->is_enabled)
-			{
-				for (ULONG_PTR j = 0; j < _r_obj_getarraysize (ptr_rule->guids); j++)
-				{
-					guid = (LPCGUID)_r_obj_getarrayitem (ptr_rule->guids, j);
-
-					if (guid)
-						_app_setfiltersecurity (engine_handle, guid, TRUE, DBG_ARG_VAR);
-				}
-			}
-		}
-
-		_r_queuedlock_releaseshared (&lock_transaction);
-	}
-
-	_app_restoreinterfacestate (_r_app_gethwnd (), is_enabled);
-
-	_r_obj_dereference (guids);
-
-	return TRUE;
+	return (is_added && !is_unavailable) ? ERROR_SUCCESS : ERROR_NOT_FOUND;
 }
 
-BOOLEAN _wfp_createappfilters (
+static ULONG _wfp_buildappfilters (
 	_In_ HANDLE engine_handle,
-	_In_ PR_LIST rules,
-	_In_ LPCWSTR file_name,
-	_In_ ULONG line,
-	_In_ BOOLEAN is_intransact
+	_In_ PITEM_APP ptr_app,
+	_Inout_ PR_ARRAY guids
 )
 {
-	PITEM_APP ptr_app;
 	PR_STRING string;
-	PR_ARRAY guids;
-	LPCGUID guid;
-	BOOLEAN is_enabled;
+	ULONG status;
 
-	if (_r_obj_isempty2 (rules))
-		return FALSE;
+	if (!ptr_app->is_enabled)
+		return ERROR_SUCCESS;
 
-	if (!is_intransact && _wfp_isfiltersapplying ())
-		is_intransact = TRUE;
+	string = _app_getappdisplayname (ptr_app, TRUE);
+	status = _wfp_createrulefilter (engine_handle, ptr_app->type, _r_obj_getstringordefault (string, L"<unknown app>"),
+		ptr_app->app_hash, NULL, NULL, NULL, FWW_APP, FWP_ACTION_PERMIT, 0, guids);
 
-	guids = _r_obj_createarray (sizeof (GUID), 0x10, NULL);
+	if (string)
+		_r_obj_dereference (string);
 
-	is_enabled = _app_initinterfacestate (_r_app_gethwnd (), FALSE);
-
-	if (!is_intransact)
-	{
-		for (ULONG_PTR i = 0; i < _r_obj_getlistsize (rules); i++)
-		{
-			ptr_app = (PITEM_APP)_r_obj_getlistitem (rules, i);
-
-			if (ptr_app && !_r_obj_isempty (ptr_app->guids))
-			{
-				_r_obj_addarrayitems (guids, ptr_app->guids->items, ptr_app->guids->count);
-
-				_r_obj_cleararray (ptr_app->guids);
-			}
-		}
-
-		for (ULONG_PTR i = 0; i < _r_obj_getarraysize (guids); i++)
-		{
-			guid = (LPCGUID)_r_obj_getarrayitem (guids, i);
-
-			if (guid)
-				_app_setfiltersecurity (engine_handle, guid, FALSE, DBG_ARG_VAR);
-		}
-
-		_r_queuedlock_acquireshared (&lock_transaction);
-
-		is_intransact = !_wfp_transact_start (engine_handle, DBG_ARG_VAR);
-	}
-
-	for (ULONG_PTR i = 0; i < _r_obj_getarraysize (guids); i++)
-	{
-		guid = (LPCGUID)_r_obj_getarrayitem (guids, i);
-
-		if (guid)
-			_wfp_deletefilter (engine_handle, guid, DBG_ARG_VAR);
-	}
-
-	for (ULONG_PTR i = 0; i < _r_obj_getlistsize (rules); i++)
-	{
-		ptr_app = (PITEM_APP)_r_obj_getlistitem (rules, i);
-
-		if (ptr_app && !!ptr_app->is_enabled)
-		{
-			string = _app_getappdisplayname (ptr_app, TRUE);
-
-			if (!_wfp_createrulefilter (engine_handle, ptr_app->type, _r_obj_getstringordefault (string, L"<unknown app>"), ptr_app->app_hash, NULL, NULL, NULL, FWW_APP, FWP_ACTION_PERMIT, 0, ptr_app->guids))
-				ptr_app->is_haveerrors = TRUE;
-
-			if (string)
-				_r_obj_dereference (string);
-		}
-	}
-
-	if (!is_intransact)
-	{
-		_wfp_transact_commit (engine_handle, DBG_ARG_VAR);
-
-		for (ULONG_PTR i = 0; i < _r_obj_getlistsize (rules); i++)
-		{
-			ptr_app = (PITEM_APP)_r_obj_getlistitem (rules, i);
-
-			if (ptr_app)
-			{
-				for (ULONG_PTR j = 0; j < _r_obj_getarraysize (ptr_app->guids); j++)
-				{
-					guid = (LPCGUID)_r_obj_getarrayitem (ptr_app->guids, j);
-
-					if (guid)
-						_app_setfiltersecurity (engine_handle, guid, TRUE, DBG_ARG_VAR);
-				}
-			}
-		}
-
-		_r_queuedlock_releaseshared (&lock_transaction);
-	}
-
-	_app_restoreinterfacestate (_r_app_gethwnd (), is_enabled);
-
-	_r_obj_dereference (guids);
-
-	return TRUE;
+	return status;
 }
 
-BOOLEAN _wfp_createglobalfilters (
+static BOOLEAN _wfp_createglobalfilters (
 	_In_ HANDLE engine_handle,
-	_In_ LPCWSTR file_name,
-	_In_ ULONG line,
-	_In_ BOOLEAN is_intransact
+	_Inout_ PR_ARRAY guids
 )
 {
 	// ipv4/ipv6 loopback
@@ -1548,45 +1139,7 @@ BOOLEAN _wfp_createglobalfilters (
 
 	FWPM_FILTER_CONDITION0 fwfc[0x04] = {0};
 	ITEM_ADDRESS address;
-	LPCGUID guid;
 	FWP_ACTION_TYPE action;
-	BOOLEAN is_enabled;
-
-	is_enabled = _app_initinterfacestate (_r_app_gethwnd (), FALSE);
-
-	if (!is_intransact && _wfp_isfiltersapplying ())
-		is_intransact = TRUE;
-
-	if (!is_intransact)
-	{
-		if (!_r_obj_isempty (filter_ids))
-		{
-			for (ULONG_PTR i = 0; i < _r_obj_getarraysize (filter_ids); i++)
-			{
-				guid = (LPCGUID)_r_obj_getarrayitem (filter_ids, i);
-
-				if (guid)
-					_app_setfiltersecurity (engine_handle, guid, FALSE, DBG_ARG_VAR);
-			}
-		}
-
-		_r_queuedlock_acquireshared (&lock_transaction);
-
-		is_intransact = !_wfp_transact_start (engine_handle, DBG_ARG_VAR);
-	}
-
-	if (!_r_obj_isempty (filter_ids))
-	{
-		for (ULONG_PTR i = 0; i < _r_obj_getarraysize (filter_ids); i++)
-		{
-			guid = (LPCGUID)_r_obj_getarrayitem (filter_ids, i);
-
-			if (guid)
-				_wfp_deletefilter (engine_handle, guid, DBG_ARG_VAR);
-		}
-
-		_r_obj_cleararray (filter_ids);
-	}
 
 	// add loopback connections permission
 	if (_r_config_getboolean (L"AllowLoopbackConnections", TRUE, NULL))
@@ -1604,10 +1157,10 @@ BOOLEAN _wfp_createglobalfilters (
 			fwfc[0].conditionValue.uint32 |= FWP_CONDITION_FLAG_IS_APPCONTAINER_LOOPBACK;
 		}
 
-		_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, FWN_LOOPBACK, fwfc, 1, &FWPM_LAYER_ALE_AUTH_CONNECT_V4, NULL, FWW_IMPORTANT, FWP_ACTION_PERMIT, 0, filter_ids);
-		_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, FWN_LOOPBACK, fwfc, 1, &FWPM_LAYER_ALE_AUTH_CONNECT_V6, NULL, FWW_IMPORTANT, FWP_ACTION_PERMIT, 0, filter_ids);
-		_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, FWN_LOOPBACK, fwfc, 1, &FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, NULL, FWW_IMPORTANT, FWP_ACTION_PERMIT, 0, filter_ids);
-		_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, FWN_LOOPBACK, fwfc, 1, &FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, NULL, FWW_IMPORTANT, FWP_ACTION_PERMIT, 0, filter_ids);
+		_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, FWN_LOOPBACK, fwfc, 1, &FWPM_LAYER_ALE_AUTH_CONNECT_V4, NULL, FWW_IMPORTANT, FWP_ACTION_PERMIT, 0, guids);
+		_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, FWN_LOOPBACK, fwfc, 1, &FWPM_LAYER_ALE_AUTH_CONNECT_V6, NULL, FWW_IMPORTANT, FWP_ACTION_PERMIT, 0, guids);
+		_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, FWN_LOOPBACK, fwfc, 1, &FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, NULL, FWW_IMPORTANT, FWP_ACTION_PERMIT, 0, guids);
+		_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, FWN_LOOPBACK, fwfc, 1, &FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, NULL, FWW_IMPORTANT, FWP_ACTION_PERMIT, 0, guids);
 
 		for (ULONG_PTR i = 0; i < RTL_NUMBER_OF (loopback_list); i++)
 		{
@@ -1623,11 +1176,11 @@ BOOLEAN _wfp_createglobalfilters (
 
 				fwfc[1].fieldKey = FWPM_CONDITION_IP_REMOTE_ADDRESS;
 
-				_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, FWN_LOOPBACK, fwfc, 2, &FWPM_LAYER_ALE_AUTH_CONNECT_V4, NULL, FWW_IMPORTANT, FWP_ACTION_PERMIT, 0, filter_ids);
+				_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, FWN_LOOPBACK, fwfc, 2, &FWPM_LAYER_ALE_AUTH_CONNECT_V4, NULL, FWW_IMPORTANT, FWP_ACTION_PERMIT, 0, guids);
 
 				fwfc[1].fieldKey = FWPM_CONDITION_IP_LOCAL_ADDRESS;
 
-				_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, FWN_LOOPBACK, fwfc, 2, &FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, NULL, FWW_IMPORTANT, FWP_ACTION_PERMIT, 0, filter_ids);
+				_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, FWN_LOOPBACK, fwfc, 2, &FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, NULL, FWW_IMPORTANT, FWP_ACTION_PERMIT, 0, guids);
 			}
 			else if (address.format == NET_ADDRESS_IPV6)
 			{
@@ -1636,11 +1189,11 @@ BOOLEAN _wfp_createglobalfilters (
 
 				fwfc[1].fieldKey = FWPM_CONDITION_IP_REMOTE_ADDRESS;
 
-				_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, FWN_LOOPBACK, fwfc, 2, &FWPM_LAYER_ALE_AUTH_CONNECT_V6, NULL, FWW_IMPORTANT, FWP_ACTION_PERMIT, 0, filter_ids);
+				_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, FWN_LOOPBACK, fwfc, 2, &FWPM_LAYER_ALE_AUTH_CONNECT_V6, NULL, FWW_IMPORTANT, FWP_ACTION_PERMIT, 0, guids);
 
 				fwfc[1].fieldKey = FWPM_CONDITION_IP_LOCAL_ADDRESS;
 
-				_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, FWN_LOOPBACK, fwfc, 2, &FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, NULL, FWW_IMPORTANT, FWP_ACTION_PERMIT, 0, filter_ids);
+				_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, FWN_LOOPBACK, fwfc, 2, &FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, NULL, FWW_IMPORTANT, FWP_ACTION_PERMIT, 0, guids);
 			}
 			else
 			{
@@ -1660,7 +1213,7 @@ BOOLEAN _wfp_createglobalfilters (
 		fwfc[0].conditionValue.type = FWP_UINT8;
 		fwfc[0].conditionValue.uint8 = IPPROTO_IPV6; // ipv6 header
 
-		_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, L"Allow6to4", fwfc, 1, &FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, NULL, FWW_IMPORTANT, FWP_ACTION_PERMIT, 0, filter_ids);
+		_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, L"Allow6to4", fwfc, 1, &FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, NULL, FWW_IMPORTANT, FWP_ACTION_PERMIT, 0, guids);
 
 		// allows icmpv6 router solicitation messages, which are required for the ipv6 stack to work properly
 		fwfc[0].fieldKey = FWPM_CONDITION_ICMP_TYPE;
@@ -1668,22 +1221,22 @@ BOOLEAN _wfp_createglobalfilters (
 		fwfc[0].conditionValue.type = FWP_UINT16;
 		fwfc[0].conditionValue.uint16 = 0x85; // router solicitation
 
-		_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, L"AllowIcmpV6Type133", fwfc, 1, &FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, NULL, FWW_IMPORTANT, FWP_ACTION_PERMIT, 0, filter_ids);
+		_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, L"AllowIcmpV6Type133", fwfc, 1, &FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, NULL, FWW_IMPORTANT, FWP_ACTION_PERMIT, 0, guids);
 
 		// allows icmpv6 router advertise messages, which are required for the ipv6 stack to work properly
 		fwfc[0].conditionValue.uint16 = 0x86; // router advertisement
 
-		_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, L"AllowIcmpV6Type134", fwfc, 1, &FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, NULL, FWW_IMPORTANT, FWP_ACTION_PERMIT, 0, filter_ids);
+		_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, L"AllowIcmpV6Type134", fwfc, 1, &FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, NULL, FWW_IMPORTANT, FWP_ACTION_PERMIT, 0, guids);
 
 		// allows icmpv6 neighbor solicitation messages, which are required for the ipv6 stack to work properly
 		fwfc[0].conditionValue.uint16 = 0x87; // neighbor solicitation
 
-		_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, L"AllowIcmpV6Type135", fwfc, 1, &FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, NULL, FWW_IMPORTANT, FWP_ACTION_PERMIT, 0, filter_ids);
+		_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, L"AllowIcmpV6Type135", fwfc, 1, &FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, NULL, FWW_IMPORTANT, FWP_ACTION_PERMIT, 0, guids);
 
 		// allows icmpv6 neighbor advertise messages, which are required for the ipv6 stack to work properly
 		fwfc[0].conditionValue.uint16 = 0x88; // neighbor advertisement
 
-		_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, L"AllowIcmpV6Type136", fwfc, 1, &FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, NULL, FWW_IMPORTANT, FWP_ACTION_PERMIT, 0, filter_ids);
+		_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, L"AllowIcmpV6Type136", fwfc, 1, &FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, NULL, FWW_IMPORTANT, FWP_ACTION_PERMIT, 0, guids);
 	}
 
 	// prevent port scanning using stealth discards and silent drops
@@ -1703,10 +1256,17 @@ BOOLEAN _wfp_createglobalfilters (
 		fwfc[1].fieldKey = FWPM_CONDITION_ICMP_TYPE;
 		fwfc[1].matchType = FWP_MATCH_EQUAL;
 		fwfc[1].conditionValue.type = FWP_UINT16;
-		fwfc[1].conditionValue.uint16 = 0x03; // destination unreachable
+		fwfc[1].conditionValue.uint16 = 3; // ICMPv4 destination unreachable
+		fwfc[2].fieldKey = FWPM_CONDITION_ICMP_CODE;
+		fwfc[2].matchType = FWP_MATCH_EQUAL;
+		fwfc[2].conditionValue.type = FWP_UINT16;
+		fwfc[2].conditionValue.uint16 = 3; // ICMPv4 port unreachable
 
-		_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, FWN_ICMP_ERROR, fwfc, 2, &FWPM_LAYER_OUTBOUND_ICMP_ERROR_V4, NULL, FWW_HIGHEST, FWP_ACTION_BLOCK, 0, filter_ids);
-		_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, FWN_ICMP_ERROR, fwfc, 2, &FWPM_LAYER_OUTBOUND_ICMP_ERROR_V6, NULL, FWW_HIGHEST, FWP_ACTION_BLOCK, 0, filter_ids);
+		_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, FWN_ICMP_ERROR, fwfc, 3, &FWPM_LAYER_OUTBOUND_ICMP_ERROR_V4, NULL, FWW_HIGHEST, FWP_ACTION_BLOCK, 0, guids);
+		fwfc[1].conditionValue.uint16 = 1; // ICMPv6 destination unreachable
+		fwfc[2].conditionValue.uint16 = 4; // ICMPv6 port unreachable
+
+		_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, FWN_ICMP_ERROR, fwfc, 3, &FWPM_LAYER_OUTBOUND_ICMP_ERROR_V6, NULL, FWW_HIGHEST, FWP_ACTION_BLOCK, 0, guids);
 
 		// blocks tcp port scanners (exclude loopback)
 		fwfc[0].conditionValue.uint32 |= FWP_CONDITION_FLAG_IS_IPSEC_SECURED;
@@ -1722,7 +1282,7 @@ BOOLEAN _wfp_createglobalfilters (
 			FWW_HIGHEST,
 			FWP_ACTION_CALLOUT_TERMINATING,
 			0,
-			filter_ids
+			guids
 		);
 
 		_wfp_createfilter (
@@ -1736,7 +1296,7 @@ BOOLEAN _wfp_createglobalfilters (
 			FWW_HIGHEST,
 			FWP_ACTION_CALLOUT_TERMINATING,
 			0,
-			filter_ids
+			guids
 		);
 	}
 
@@ -1755,21 +1315,21 @@ BOOLEAN _wfp_createglobalfilters (
 			fwfc[0].conditionValue.uint32 |= FWP_CONDITION_FLAG_IS_APPCONTAINER_LOOPBACK;
 		}
 
-		_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, FWN_BOOTTIME, fwfc, 1, &FWPM_LAYER_IPFORWARD_V4, NULL, FWW_IMPORTANT, FWP_ACTION_PERMIT, FWPM_FILTER_FLAG_BOOTTIME, filter_ids);
-		_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, FWN_BOOTTIME, fwfc, 1, &FWPM_LAYER_IPFORWARD_V6, NULL, FWW_IMPORTANT, FWP_ACTION_PERMIT, FWPM_FILTER_FLAG_BOOTTIME, filter_ids);
-		_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, FWN_BOOTTIME, fwfc, 1, &FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, NULL, FWW_IMPORTANT, FWP_ACTION_PERMIT, FWPM_FILTER_FLAG_BOOTTIME, filter_ids);
-		_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, FWN_BOOTTIME, fwfc, 1, &FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, NULL, FWW_IMPORTANT, FWP_ACTION_PERMIT, FWPM_FILTER_FLAG_BOOTTIME, filter_ids);
-		_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, FWN_BOOTTIME, fwfc, 1, &FWPM_LAYER_INBOUND_ICMP_ERROR_V4, NULL, FWW_IMPORTANT, FWP_ACTION_PERMIT, FWPM_FILTER_FLAG_BOOTTIME, filter_ids);
-		_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, FWN_BOOTTIME, fwfc, 1, &FWPM_LAYER_INBOUND_ICMP_ERROR_V6, NULL, FWW_IMPORTANT, FWP_ACTION_PERMIT, FWPM_FILTER_FLAG_BOOTTIME, filter_ids);
-		_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, FWN_BOOTTIME, fwfc, 1, &FWPM_LAYER_OUTBOUND_ICMP_ERROR_V4, NULL, FWW_IMPORTANT, FWP_ACTION_PERMIT, FWPM_FILTER_FLAG_BOOTTIME, filter_ids);
-		_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, FWN_BOOTTIME, fwfc, 1, &FWPM_LAYER_OUTBOUND_ICMP_ERROR_V6, NULL, FWW_IMPORTANT, FWP_ACTION_PERMIT, FWPM_FILTER_FLAG_BOOTTIME, filter_ids);
+		_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, FWN_BOOTTIME, fwfc, 1, &FWPM_LAYER_IPFORWARD_V4, NULL, FWW_IMPORTANT, FWP_ACTION_PERMIT, FWPM_FILTER_FLAG_BOOTTIME, guids);
+		_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, FWN_BOOTTIME, fwfc, 1, &FWPM_LAYER_IPFORWARD_V6, NULL, FWW_IMPORTANT, FWP_ACTION_PERMIT, FWPM_FILTER_FLAG_BOOTTIME, guids);
+		_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, FWN_BOOTTIME, fwfc, 1, &FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, NULL, FWW_IMPORTANT, FWP_ACTION_PERMIT, FWPM_FILTER_FLAG_BOOTTIME, guids);
+		_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, FWN_BOOTTIME, fwfc, 1, &FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, NULL, FWW_IMPORTANT, FWP_ACTION_PERMIT, FWPM_FILTER_FLAG_BOOTTIME, guids);
+		_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, FWN_BOOTTIME, fwfc, 1, &FWPM_LAYER_INBOUND_ICMP_ERROR_V4, NULL, FWW_IMPORTANT, FWP_ACTION_PERMIT, FWPM_FILTER_FLAG_BOOTTIME, guids);
+		_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, FWN_BOOTTIME, fwfc, 1, &FWPM_LAYER_INBOUND_ICMP_ERROR_V6, NULL, FWW_IMPORTANT, FWP_ACTION_PERMIT, FWPM_FILTER_FLAG_BOOTTIME, guids);
+		_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, FWN_BOOTTIME, fwfc, 1, &FWPM_LAYER_OUTBOUND_ICMP_ERROR_V4, NULL, FWW_IMPORTANT, FWP_ACTION_PERMIT, FWPM_FILTER_FLAG_BOOTTIME, guids);
+		_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, FWN_BOOTTIME, fwfc, 1, &FWPM_LAYER_OUTBOUND_ICMP_ERROR_V6, NULL, FWW_IMPORTANT, FWP_ACTION_PERMIT, FWPM_FILTER_FLAG_BOOTTIME, guids);
 
-		_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, FWN_BOOTTIME, NULL, 0, &FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, NULL, FWW_LOWEST, FWP_ACTION_BLOCK, FWPM_FILTER_FLAG_BOOTTIME, filter_ids);
-		_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, FWN_BOOTTIME, NULL, 0, &FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, NULL, FWW_LOWEST, FWP_ACTION_BLOCK, FWPM_FILTER_FLAG_BOOTTIME, filter_ids);
-		_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, FWN_BOOTTIME, NULL, 0, &FWPM_LAYER_INBOUND_ICMP_ERROR_V4, NULL, FWW_LOWEST, FWP_ACTION_BLOCK, FWPM_FILTER_FLAG_BOOTTIME, filter_ids);
-		_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, FWN_BOOTTIME, NULL, 0, &FWPM_LAYER_INBOUND_ICMP_ERROR_V6, NULL, FWW_LOWEST, FWP_ACTION_BLOCK, FWPM_FILTER_FLAG_BOOTTIME, filter_ids);
-		_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, FWN_BOOTTIME, NULL, 0, &FWPM_LAYER_OUTBOUND_ICMP_ERROR_V4, NULL, FWW_LOWEST, FWP_ACTION_BLOCK, FWPM_FILTER_FLAG_BOOTTIME, filter_ids);
-		_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, FWN_BOOTTIME, NULL, 0, &FWPM_LAYER_OUTBOUND_ICMP_ERROR_V6, NULL, FWW_LOWEST, FWP_ACTION_BLOCK, FWPM_FILTER_FLAG_BOOTTIME, filter_ids);
+		_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, FWN_BOOTTIME, NULL, 0, &FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, NULL, FWW_LOWEST, FWP_ACTION_BLOCK, FWPM_FILTER_FLAG_BOOTTIME, guids);
+		_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, FWN_BOOTTIME, NULL, 0, &FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, NULL, FWW_LOWEST, FWP_ACTION_BLOCK, FWPM_FILTER_FLAG_BOOTTIME, guids);
+		_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, FWN_BOOTTIME, NULL, 0, &FWPM_LAYER_INBOUND_ICMP_ERROR_V4, NULL, FWW_LOWEST, FWP_ACTION_BLOCK, FWPM_FILTER_FLAG_BOOTTIME, guids);
+		_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, FWN_BOOTTIME, NULL, 0, &FWPM_LAYER_INBOUND_ICMP_ERROR_V6, NULL, FWW_LOWEST, FWP_ACTION_BLOCK, FWPM_FILTER_FLAG_BOOTTIME, guids);
+		_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, FWN_BOOTTIME, NULL, 0, &FWPM_LAYER_OUTBOUND_ICMP_ERROR_V4, NULL, FWW_LOWEST, FWP_ACTION_BLOCK, FWPM_FILTER_FLAG_BOOTTIME, guids);
+		_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, FWN_BOOTTIME, NULL, 0, &FWPM_LAYER_OUTBOUND_ICMP_ERROR_V6, NULL, FWW_LOWEST, FWP_ACTION_BLOCK, FWPM_FILTER_FLAG_BOOTTIME, guids);
 
 		// win7+ boot-time features
 		//
@@ -1782,8 +1342,8 @@ BOOLEAN _wfp_createglobalfilters (
 			fwfc[0].conditionValue.type = FWP_UINT32;
 			fwfc[0].conditionValue.uint32 = FWP_CONDITION_FLAG_IS_OUTBOUND_PASS_THRU | FWP_CONDITION_FLAG_IS_INBOUND_PASS_THRU;
 
-			_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, FWN_BOOTTIME, fwfc, 1, &FWPM_LAYER_IPFORWARD_V4, NULL, FWW_APP, FWP_ACTION_BLOCK, FWPM_FILTER_FLAG_BOOTTIME, filter_ids);
-			_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, FWN_BOOTTIME, fwfc, 1, &FWPM_LAYER_IPFORWARD_V6, NULL, FWW_APP, FWP_ACTION_BLOCK, FWPM_FILTER_FLAG_BOOTTIME, filter_ids);
+			_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, FWN_BOOTTIME, fwfc, 1, &FWPM_LAYER_IPFORWARD_V4, NULL, FWW_APP, FWP_ACTION_BLOCK, FWPM_FILTER_FLAG_BOOTTIME, guids);
+			_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, FWN_BOOTTIME, fwfc, 1, &FWPM_LAYER_IPFORWARD_V6, NULL, FWW_APP, FWP_ACTION_BLOCK, FWPM_FILTER_FLAG_BOOTTIME, guids);
 		}
 	}
 
@@ -1806,7 +1366,7 @@ BOOLEAN _wfp_createglobalfilters (
 				FWW_LOWEST,
 				FWP_ACTION_CALLOUT_TERMINATING,
 				0,
-				filter_ids
+				guids
 			);
 
 			_wfp_createfilter (
@@ -1820,39 +1380,410 @@ BOOLEAN _wfp_createglobalfilters (
 				FWW_LOWEST,
 				FWP_ACTION_CALLOUT_TERMINATING,
 				0,
-				filter_ids
+				guids
 			);
 		}
 	}
 
 	// fallback
-	_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, FWN_BLOCK_CONNECTION, NULL, 0, &FWPM_LAYER_ALE_AUTH_CONNECT_V4, NULL, FWW_LOWEST, action, 0, filter_ids);
-	_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, FWN_BLOCK_CONNECTION, NULL, 0, &FWPM_LAYER_ALE_AUTH_CONNECT_V6, NULL, FWW_LOWEST, action, 0, filter_ids);
+	if (_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, FWN_BLOCK_CONNECTION, NULL, 0, &FWPM_LAYER_ALE_AUTH_CONNECT_V4, NULL, FWW_LOWEST, action, 0, guids) != ERROR_SUCCESS)
+		return FALSE;
+	if (_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, FWN_BLOCK_CONNECTION, NULL, 0, &FWPM_LAYER_ALE_AUTH_CONNECT_V6, NULL, FWW_LOWEST, action, 0, guids) != ERROR_SUCCESS)
+		return FALSE;
 
 	// block inbound connections
 	action = (_r_config_getboolean (L"UseStealthMode", TRUE, NULL) || _r_config_getboolean (L"BlockInboundConnections", TRUE, NULL)) ? FWP_ACTION_BLOCK : FWP_ACTION_PERMIT;
 
-	_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, FWN_BLOCK_RECVACCEPT, NULL, 0, &FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, NULL, FWW_LOWEST, action, 0, filter_ids);
-	_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, FWN_BLOCK_RECVACCEPT, NULL, 0, &FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, NULL, FWW_LOWEST, action, 0, filter_ids);
-
-	if (!is_intransact)
-	{
-		_wfp_transact_commit (engine_handle, DBG_ARG_VAR);
-
-		for (ULONG_PTR i = 0; i < _r_obj_getarraysize (filter_ids); i++)
-		{
-			guid = (LPCGUID)_r_obj_getarrayitem (filter_ids, i);
-
-			if (guid)
-				_app_setfiltersecurity (engine_handle, guid, TRUE, DBG_ARG_VAR);
-		}
-
-		_r_queuedlock_releaseshared (&lock_transaction);
-	}
-
-	_app_restoreinterfacestate (_r_app_gethwnd (), is_enabled);
+	if (_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, FWN_BLOCK_RECVACCEPT, NULL, 0, &FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, NULL, FWW_LOWEST, action, 0, guids) != ERROR_SUCCESS)
+		return FALSE;
+	if (_wfp_createfilter (engine_handle, DATA_FILTER_GENERAL, FWN_BLOCK_RECVACCEPT, NULL, 0, &FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, NULL, FWW_LOWEST, action, 0, guids) != ERROR_SUCCESS)
+		return FALSE;
 
 	return TRUE;
+}
+
+static VOID _wfp_securecalloutarray (
+	_In_ HANDLE engine_handle,
+	_In_ PR_ARRAY callouts,
+	_In_ BOOLEAN is_secure
+)
+{
+	for (ULONG_PTR i = 0; i < _r_obj_getarraysize (callouts); i++)
+		_app_setcalloutsecurity (engine_handle, (LPCGUID)_r_obj_getarrayitem (callouts, i), is_secure);
+}
+
+static BOOLEAN _wfp_deletepolicyobjects (
+	_In_ HANDLE engine_handle,
+	_In_opt_ PR_ARRAY callouts
+)
+{
+	LPCGUID guid;
+	ULONG status;
+
+	if (callouts)
+	{
+		for (ULONG_PTR i = 0; i < _r_obj_getarraysize (callouts); i++)
+		{
+			guid = (LPCGUID)_r_obj_getarrayitem (callouts, i);
+			status = FwpmCalloutDeleteByKey0 (engine_handle, guid);
+
+			if (status != ERROR_SUCCESS && status != FWP_E_CALLOUT_NOT_FOUND)
+			{
+				_r_log (LOG_LEVEL_ERROR, &GUID_TrayIcon, L"FwpmCalloutDeleteByKey0", NULL, status);
+
+				return FALSE;
+			}
+		}
+	}
+
+	status = FwpmSubLayerDeleteByKey0 (engine_handle, &GUID_WfpSublayer);
+
+	if (status != ERROR_SUCCESS && status != FWP_E_SUBLAYER_NOT_FOUND)
+	{
+		_r_log (LOG_LEVEL_ERROR, &GUID_TrayIcon, L"FwpmSubLayerDeleteByKey0", NULL, status);
+
+		return FALSE;
+	}
+
+	status = FwpmProviderDeleteByKey0 (engine_handle, &GUID_WfpProvider);
+
+	if (status != ERROR_SUCCESS && status != FWP_E_PROVIDER_NOT_FOUND)
+	{
+		_r_log (LOG_LEVEL_ERROR, &GUID_TrayIcon, L"FwpmProviderDeleteByKey0", NULL, status);
+
+		return FALSE;
+	}
+
+	return TRUE;
+}
+
+typedef struct _WFP_FILTER_UPDATE
+{
+	PITEM_APP app;
+	PITEM_RULE rule;
+	PR_ARRAY guids;
+	BOOLEAN has_error;
+} WFP_FILTER_UPDATE, *PWFP_FILTER_UPDATE;
+
+static BOOLEAN _wfp_replacefilters (
+	_In_ HANDLE engine_handle,
+	_In_opt_ PR_LIST apps,
+	_In_opt_ PR_LIST rules,
+	_In_ BOOLEAN is_full,
+	_In_ BOOLEAN is_changing_lifetime,
+	_In_ LPCWSTR file_name,
+	_In_ ULONG line
+)
+{
+	const ULONG_PTR app_count = apps ? _r_obj_getlistsize (apps) : 0;
+	const ULONG_PTR rule_count = rules ? _r_obj_getlistsize (rules) : 0;
+	WFP_FILTER_UPDATE update;
+	PWFP_FILTER_UPDATE ptr_update;
+	PR_ARRAY updates, old_guids, old_callouts = NULL, global_guids = NULL, current_guids;
+	BOOLEAN is_success = FALSE;
+	ULONG status;
+
+	if (is_full)
+	{
+		status = _wfp_dumpfilters (engine_handle, &GUID_WfpProvider, &old_guids);
+
+		if (status != ERROR_SUCCESS && status != ERROR_NOT_FOUND)
+			return FALSE;
+
+		if (is_changing_lifetime)
+		{
+			status = _wfp_dumpcallouts (engine_handle, &GUID_WfpProvider, &old_callouts);
+
+			if (status != ERROR_SUCCESS && status != ERROR_NOT_FOUND)
+			{
+				if (old_guids)
+					_r_obj_dereference (old_guids);
+
+				return FALSE;
+			}
+
+			if (old_callouts)
+				_wfp_securecalloutarray (engine_handle, old_callouts, FALSE);
+		}
+
+		global_guids = _r_obj_createarray (sizeof (GUID), 0x10, NULL);
+	}
+	else
+	{
+		old_guids = _r_obj_createarray (sizeof (GUID), 0x10, NULL);
+	}
+
+	updates = _r_obj_createarray (sizeof (WFP_FILTER_UPDATE), app_count + rule_count, NULL);
+
+	for (ULONG_PTR i = 0; i < app_count + rule_count; i++)
+	{
+		RtlZeroMemory (&update, sizeof (update));
+
+		if (i < app_count)
+		{
+			update.app = (PITEM_APP)_r_obj_getlistitem (apps, i);
+			current_guids = update.app->guids;
+		}
+		else
+		{
+			update.rule = (PITEM_RULE)_r_obj_getlistitem (rules, i - app_count);
+			current_guids = update.rule->guids;
+		}
+
+		if (!is_full && !_r_obj_isempty2 (current_guids))
+			_r_obj_addarrayitems (old_guids, current_guids->items, current_guids->count);
+
+		_r_obj_addarrayitem (updates, &update, NULL);
+	}
+
+	if (old_guids)
+		_wfp_securefilterarray (engine_handle, old_guids, FALSE, DBG_ARG_VAR);
+
+	if (!_wfp_transact_start (engine_handle, DBG_ARG_VAR))
+		goto RestoreSecurity;
+
+	if (old_guids && !_wfp_deletefilterarray (engine_handle, old_guids, DBG_ARG_VAR))
+		goto AbortTransaction;
+
+	// WFP does not let us change the lifetime of an existing provider or sublayer.
+	if (is_changing_lifetime)
+	{
+		if (!_wfp_deletepolicyobjects (engine_handle, old_callouts) || !_wfp_addpolicyobjects (engine_handle, TRUE, TRUE))
+			goto AbortTransaction;
+	}
+
+	for (ULONG_PTR i = 0; i < _r_obj_getarraysize (updates); i++)
+	{
+		ptr_update = (PWFP_FILTER_UPDATE)_r_obj_getarrayitem (updates, i);
+
+		if (ptr_update->app ? !ptr_update->app->is_enabled : !ptr_update->rule->is_enabled)
+			continue;
+
+		ptr_update->guids = _r_obj_createarray (sizeof (GUID), 0x02, NULL);
+
+		if (ptr_update->app)
+		{
+			status = _wfp_buildappfilters (engine_handle, ptr_update->app, ptr_update->guids);
+		}
+		else
+		{
+			status = _wfp_buildrulefilters (engine_handle, ptr_update->rule, ptr_update->guids);
+		}
+
+		if (status == ERROR_INVALID_DATA)
+		{
+			if (!_wfp_deletefilterarray (engine_handle, ptr_update->guids, DBG_ARG_VAR))
+				goto AbortTransaction;
+
+			_r_obj_cleararray (ptr_update->guids);
+		}
+		else if (status != ERROR_SUCCESS && status != ERROR_NOT_FOUND)
+		{
+			goto AbortTransaction;
+		}
+
+		ptr_update->has_error = (status != ERROR_SUCCESS);
+	}
+
+	if (is_full && !_wfp_createglobalfilters (engine_handle, global_guids))
+		goto AbortTransaction;
+
+	if (!_wfp_transact_commit (engine_handle, DBG_ARG_VAR))
+		goto RestoreSecurity;
+
+	is_success = TRUE;
+
+	if (is_full)
+	{
+		_r_obj_cleararray (filter_ids);
+		_r_obj_addarrayitems (filter_ids, global_guids->items, global_guids->count);
+		_wfp_securefilterarray (engine_handle, filter_ids, TRUE, DBG_ARG_VAR);
+	}
+
+	for (ULONG_PTR i = 0; i < _r_obj_getarraysize (updates); i++)
+	{
+		ptr_update = (PWFP_FILTER_UPDATE)_r_obj_getarrayitem (updates, i);
+
+		if (ptr_update->app)
+		{
+			current_guids = ptr_update->app->guids;
+			ptr_update->app->is_haveerrors = ptr_update->has_error;
+		}
+		else
+		{
+			current_guids = ptr_update->rule->guids;
+			ptr_update->rule->is_haveerrors = ptr_update->has_error;
+		}
+
+		_r_obj_cleararray (current_guids);
+
+		if (!_r_obj_isempty (ptr_update->guids))
+		{
+			_r_obj_addarrayitems (current_guids, ptr_update->guids->items, ptr_update->guids->count);
+			_wfp_securefilterarray (engine_handle, current_guids, TRUE, DBG_ARG_VAR);
+		}
+	}
+
+	goto CleanupExit;
+
+AbortTransaction:
+
+	FwpmTransactionAbort0 (engine_handle);
+
+RestoreSecurity:
+
+	if (old_callouts)
+		_wfp_securecalloutarray (engine_handle, old_callouts, TRUE);
+
+	if (old_guids)
+		_wfp_securefilterarray (engine_handle, old_guids, TRUE, DBG_ARG_VAR);
+
+	for (ULONG_PTR i = 0; i < _r_obj_getarraysize (updates); i++)
+	{
+		ptr_update = (PWFP_FILTER_UPDATE)_r_obj_getarrayitem (updates, i);
+
+		if (ptr_update->app)
+		{
+			ptr_update->app->is_haveerrors = TRUE;
+		}
+		else
+		{
+			ptr_update->rule->is_haveerrors = TRUE;
+		}
+	}
+
+CleanupExit:
+
+	for (ULONG_PTR i = 0; i < _r_obj_getarraysize (updates); i++)
+	{
+		ptr_update = (PWFP_FILTER_UPDATE)_r_obj_getarrayitem (updates, i);
+
+		if (ptr_update->guids)
+			_r_obj_dereference (ptr_update->guids);
+	}
+
+	_r_obj_dereference (updates);
+
+	if (old_guids)
+		_r_obj_dereference (old_guids);
+
+	if (global_guids)
+		_r_obj_dereference (global_guids);
+
+	if (old_callouts)
+		_r_obj_dereference (old_callouts);
+
+	return is_success;
+}
+
+BOOLEAN _wfp_installfilters (
+	_In_ HANDLE engine_handle
+)
+{
+	PITEM_APP ptr_app = NULL;
+	PITEM_RULE ptr_rule;
+	PR_LIST apps, rules;
+	ENUM_INSTALL_TYPE install_type;
+	ULONG_PTR enum_key = 0;
+	BOOLEAN is_changing_lifetime, is_success;
+
+	apps = _r_obj_createlist (0x10, &_r_obj_dereference);
+	rules = _r_obj_createlist (0x10, &_r_obj_dereference);
+
+	_r_queuedlock_acquireexclusive (&lock_transaction);
+
+	_r_queuedlock_acquireshared (&lock_apps);
+
+	while (_r_obj_enumhashtablepointer (apps_table, (PVOID_PTR)&ptr_app, NULL, &enum_key))
+		_r_obj_addlistitem (apps, _r_obj_reference (ptr_app), NULL);
+
+	_r_queuedlock_releaseshared (&lock_apps);
+
+	_r_queuedlock_acquireshared (&lock_rules);
+
+	for (ULONG_PTR i = 0; i < _r_obj_getlistsize (rules_list); i++)
+	{
+		ptr_rule = (PITEM_RULE)_r_obj_getlistitem (rules_list, i);
+
+		if (ptr_rule)
+			_r_obj_addlistitem (rules, _r_obj_reference (ptr_rule), NULL);
+	}
+
+	_r_queuedlock_releaseshared (&lock_rules);
+
+	_app_setprovidersecurity (engine_handle, &GUID_WfpProvider, FALSE);
+	_app_setsublayersecurity (engine_handle, &GUID_WfpSublayer, FALSE);
+
+	install_type = config.is_filterstemporary ? INSTALL_ENABLED_TEMPORARY : INSTALL_ENABLED;
+	is_changing_lifetime = (_wfp_isproviderinstalled (engine_handle) != install_type) ||
+		(_wfp_issublayerinstalled (engine_handle) != install_type);
+	is_success = _wfp_replacefilters (engine_handle, apps, rules, TRUE, is_changing_lifetime, DBG_ARG);
+
+	_app_setprovidersecurity (engine_handle, &GUID_WfpProvider, TRUE);
+	_app_setsublayersecurity (engine_handle, &GUID_WfpSublayer, TRUE);
+
+	_r_queuedlock_releaseexclusive (&lock_transaction);
+
+	_r_obj_dereference (rules);
+	_r_obj_dereference (apps);
+
+	return is_success;
+}
+
+BOOLEAN _wfp_createrulefilters (
+	_In_ HANDLE engine_handle,
+	_In_ PR_LIST rules,
+	_In_ LPCWSTR file_name,
+	_In_ ULONG line,
+	_In_ BOOLEAN is_intransact
+)
+{
+	ENUM_INSTALL_TYPE install_type;
+	BOOLEAN is_success = FALSE;
+
+	assert (!is_intransact);
+
+	_r_queuedlock_acquireexclusive (&lock_transaction);
+
+	install_type = _wfp_isproviderinstalled (engine_handle);
+
+	if (install_type != INSTALL_DISABLED && !_r_obj_isempty (rules))
+	{
+		config.is_filterstemporary = (install_type == INSTALL_ENABLED_TEMPORARY);
+		is_success = _wfp_replacefilters (engine_handle, NULL, rules, FALSE, FALSE, DBG_ARG_VAR);
+	}
+
+	_r_queuedlock_releaseexclusive (&lock_transaction);
+
+	return is_success;
+}
+
+BOOLEAN _wfp_createappfilters (
+	_In_ HANDLE engine_handle,
+	_In_ PR_LIST apps,
+	_In_ LPCWSTR file_name,
+	_In_ ULONG line,
+	_In_ BOOLEAN is_intransact
+)
+{
+	ENUM_INSTALL_TYPE install_type;
+	BOOLEAN is_success = FALSE;
+
+	assert (!is_intransact);
+
+	_r_queuedlock_acquireexclusive (&lock_transaction);
+
+	install_type = _wfp_isproviderinstalled (engine_handle);
+
+	if (install_type != INSTALL_DISABLED && !_r_obj_isempty (apps))
+	{
+		config.is_filterstemporary = (install_type == INSTALL_ENABLED_TEMPORARY);
+		is_success = _wfp_replacefilters (engine_handle, apps, NULL, FALSE, FALSE, DBG_ARG_VAR);
+	}
+
+	_r_queuedlock_releaseexclusive (&lock_transaction);
+
+	return is_success;
 }
 
 _Success_ (return == ERROR_SUCCESS)
@@ -2009,68 +1940,208 @@ CleanupExit:
 	return status;
 }
 
+static BOOLEAN _wfp_removeallfilters (
+	_In_ HANDLE engine_handle
+)
+{
+	PR_ARRAY callouts = NULL, filters = NULL;
+	BOOLEAN is_success = FALSE;
+	ULONG status;
+
+	_r_queuedlock_acquireexclusive (&lock_transaction);
+
+	status = _wfp_dumpfilters (engine_handle, &GUID_WfpProvider, &filters);
+
+	if (status != ERROR_SUCCESS && status != ERROR_NOT_FOUND)
+		goto CleanupExit;
+
+	status = _wfp_dumpcallouts (engine_handle, &GUID_WfpProvider, &callouts);
+
+	if (status != ERROR_SUCCESS && status != ERROR_NOT_FOUND)
+		goto CleanupExit;
+
+	if (filters)
+		_wfp_securefilterarray (engine_handle, filters, FALSE, DBG_ARG);
+
+	if (callouts)
+		_wfp_securecalloutarray (engine_handle, callouts, FALSE);
+
+	_app_setprovidersecurity (engine_handle, &GUID_WfpProvider, FALSE);
+	_app_setsublayersecurity (engine_handle, &GUID_WfpSublayer, FALSE);
+
+	if (!_wfp_transact_start (engine_handle, DBG_ARG))
+		goto RestoreSecurity;
+
+	if (filters && !_wfp_deletefilterarray (engine_handle, filters, DBG_ARG))
+		goto AbortTransaction;
+
+	if (!_wfp_deletepolicyobjects (engine_handle, callouts))
+		goto AbortTransaction;
+
+	if (!_wfp_transact_commit (engine_handle, DBG_ARG))
+		goto RestoreSecurity;
+
+	_wfp_clearfilter_ids ();
+	is_success = TRUE;
+
+	goto CleanupExit;
+
+AbortTransaction:
+
+	FwpmTransactionAbort0 (engine_handle);
+
+RestoreSecurity:
+
+	if (filters)
+		_wfp_securefilterarray (engine_handle, filters, TRUE, DBG_ARG);
+
+	if (callouts)
+		_wfp_securecalloutarray (engine_handle, callouts, TRUE);
+
+	_app_setprovidersecurity (engine_handle, &GUID_WfpProvider, TRUE);
+	_app_setsublayersecurity (engine_handle, &GUID_WfpSublayer, TRUE);
+
+CleanupExit:
+
+	if (callouts)
+		_r_obj_dereference (callouts);
+
+	if (filters)
+		_r_obj_dereference (filters);
+
+	_r_queuedlock_releaseexclusive (&lock_transaction);
+
+	return is_success;
+}
+
+BOOLEAN _wfp_uninitialize (
+	_In_ HANDLE engine_handle,
+	_In_ BOOLEAN is_full
+)
+{
+	FWP_VALUE0 val = {0};
+	ULONG status;
+
+	if (is_full && !_wfp_removeallfilters (engine_handle))
+		return FALSE;
+
+	if (config.is_neteventset)
+	{
+		_wfp_logunsubscribe (engine_handle);
+
+		if (!config.is_neteventenabled)
+		{
+			val.type = FWP_UINT32;
+			val.uint32 = FALSE;
+
+			status = FwpmEngineSetOption0 (engine_handle, FWPM_ENGINE_COLLECT_NET_EVENTS, &val);
+
+			if (status == ERROR_SUCCESS)
+				config.is_neteventset = FALSE;
+		}
+	}
+
+	return TRUE;
+}
+
+BOOLEAN _wfp_enablefilters (
+	_In_opt_ HWND hwnd,
+	_In_ HANDLE engine_handle
+)
+{
+	BOOLEAN was_installed;
+
+	was_installed = (_wfp_isproviderinstalled (engine_handle) != INSTALL_DISABLED);
+
+	if (!_wfp_initialize (hwnd, engine_handle))
+		return FALSE;
+
+	if (_wfp_installfilters (engine_handle))
+		return TRUE;
+
+	if (!was_installed)
+		_wfp_uninitialize (engine_handle, TRUE);
+
+	return FALSE;
+}
+
 VOID NTAPI _wfp_applythread (
 	_In_ PVOID arglist
 )
 {
 	PITEM_CONTEXT context;
+	ENUM_INSTALL_TYPE install_type;
 	HANDLE engine_handle;
+	HWND hwnd;
+	BOOLEAN is_success;
 
 	_r_queuedlock_acquireshared (&lock_apply);
 
 	context = (PITEM_CONTEXT)arglist;
 	engine_handle = _wfp_getenginehandle ();
-
-	// dropped packets logging (win7+)
-	if (config.is_neteventset)
-		_wfp_logunsubscribe (engine_handle);
+	hwnd = context->hwnd;
 
 	if (context->is_install)
 	{
-		if (_wfp_initialize (context->hwnd, engine_handle))
-			_wfp_installfilters (engine_handle);
+		install_type = _wfp_isproviderinstalled (engine_handle);
+
+		if (install_type != INSTALL_DISABLED)
+			config.is_filterstemporary = (install_type == INSTALL_ENABLED_TEMPORARY);
+
+		is_success = _wfp_enablefilters (hwnd, engine_handle);
+
+		if (is_success && context->is_change_windows_firewall)
+			_wfp_firewallenable (FALSE);
 	}
 	else
 	{
-		if (_r_sys_isosversiongreaterorequal (WINDOWS_10))
-			_app_wufixenable (context->hwnd, FALSE);
+		// If requested, leave Windows Firewall active before removing simplewall's filters.
+		is_success = !context->is_change_windows_firewall || _wfp_firewallenable (TRUE);
 
-		_wfp_destroyfilters (engine_handle);
-		_wfp_uninitialize (engine_handle, TRUE);
+		if (is_success)
+			is_success = _wfp_uninitialize (engine_handle, TRUE);
 	}
 
-	// dropped packets logging (win7+)
-	if (config.is_neteventset)
-		_wfp_logsubscribe (context->hwnd, engine_handle);
+	if (is_success && _r_sys_isosversiongreaterorequal (WINDOWS_10))
+	{
+		_app_wufixenable (hwnd, context->is_install && _r_config_getboolean (L"IsWUFixEnabled", FALSE, NULL));
+	}
 
-	if (_r_sys_isosversiongreaterorequal (WINDOWS_10))
-		_app_wufixenable (context->hwnd, _r_config_getboolean (L"IsWUFixEnabled", FALSE, NULL));
-
-	_app_restoreinterfacestate (context->hwnd, TRUE);
-	_app_setinterfacestate (context->hwnd, _r_dc_getwindowdpi (context->hwnd));
+	_app_restoreinterfacestate (hwnd, TRUE);
+	_app_setinterfacestate (hwnd, _r_dc_getwindowdpi (hwnd));
+	_app_profile_save (hwnd);
 
 	_r_freelist_deleteitem (&context_free_list, context);
-
-	_app_profile_save (context->hwnd);
-
 	_r_queuedlock_releaseshared (&lock_apply);
+	_InterlockedDecrement (&wfp_pending);
 }
 
-VOID _wfp_firewallenable (
+BOOLEAN _wfp_firewallenable (
 	_In_ BOOLEAN is_enable
 )
 {
 	NET_FW_PROFILE_TYPE2 profile_types[] = {NET_FW_PROFILE2_DOMAIN, NET_FW_PROFILE2_PRIVATE, NET_FW_PROFILE2_PUBLIC};
 	INetFwPolicy2 *INetFwPolicy = NULL;
-	HRESULT status;
+	BOOLEAN is_success = TRUE;
+	HRESULT status, co_status;
+
+	co_status = CoInitializeEx (NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+
+	if (FAILED (co_status) && co_status != RPC_E_CHANGED_MODE)
+	{
+		_r_log (LOG_LEVEL_ERROR, &GUID_TrayIcon, L"CoInitializeEx", NULL, co_status);
+
+		return FALSE;
+	}
 
 	status = CoCreateInstance (&CLSID_NetFwPolicy2, NULL, CLSCTX_INPROC_SERVER, &IID_INetFwPolicy2, (PVOID_PTR)&INetFwPolicy);
 
 	if (FAILED (status))
 	{
-		_r_log (LOG_LEVEL_INFO, NULL, L"CoCreateInstance", L"IID_INetFwPolicy2", status);
+		_r_log (LOG_LEVEL_ERROR, &GUID_TrayIcon, L"CoCreateInstance", L"IID_INetFwPolicy2", status);
+		is_success = FALSE;
 
-		return;
+		goto CleanupExit;
 	}
 
 	for (ULONG_PTR i = 0; i < RTL_NUMBER_OF (profile_types); i++)
@@ -2078,10 +2149,21 @@ VOID _wfp_firewallenable (
 		status = INetFwPolicy2_put_FirewallEnabled (INetFwPolicy, profile_types[i], is_enable ? VARIANT_TRUE : VARIANT_FALSE);
 
 		if (FAILED (status))
-			_r_log_v (LOG_LEVEL_INFO, NULL, L"INetFwPolicy2_put_FirewallEnabled", status, L"%d", profile_types[i]);
+		{
+			_r_log_v (LOG_LEVEL_ERROR, &GUID_TrayIcon, L"INetFwPolicy2_put_FirewallEnabled", status, L"%d", profile_types[i]);
+
+			is_success = FALSE;
+		}
 	}
 
 	INetFwPolicy2_Release (INetFwPolicy);
+
+CleanupExit:
+
+	if (SUCCEEDED (co_status))
+		CoUninitialize ();
+
+	return is_success;
 }
 
 BOOLEAN _wfp_firewallisenabled ()

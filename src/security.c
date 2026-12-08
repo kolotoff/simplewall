@@ -49,11 +49,13 @@ PACL _app_createaccesscontrollist (
 	_In_ BOOLEAN is_secure
 )
 {
+	const ACCESS_MASK protect_rights = FWPM_ACTRL_WRITE | DELETE | WRITE_DAC | WRITE_OWNER;
 	PACCESS_ALLOWED_ACE ace = NULL;
 	EXPLICIT_ACCESS ea[3] = {0};
-	PACL new_dacl = NULL;
+	PACL acl_copy, new_dacl = NULL;
 	ULONG count = 0;
 	BOOLEAN is_currentuserhaverights = FALSE, is_openforeveryone = FALSE, is_secured = FALSE;
+	BOOLEAN has_legacy_grant = FALSE;
 	NTSTATUS status;
 
 	for (WORD ace_index = 0; ace_index < acl->AceCount; ace_index++)
@@ -74,7 +76,7 @@ PACL _app_createaccesscontrollist (
 			// src: https://github.com/henrypp/simplewall/blob/v.2.3.13/src/main.cpp#L8354
 			// src: https://github.com/henrypp/simplewall/blob/v.2.4.6/src/main.cpp#L8828
 			// src: https://github.com/henrypp/simplewall/blob/v.3.0.5/src/wfp.cpp#L109
-			if (RtlEqualSid (&ace->SidStart, config.builtin_current_sid))
+			if (config.builtin_current_sid && RtlEqualSid (&ace->SidStart, config.builtin_current_sid))
 			{
 				if ((ace->Mask & (FWPM_GENERIC_EXECUTE | FWPM_GENERIC_WRITE | DELETE | WRITE_DAC | WRITE_OWNER)) != 0)
 					is_currentuserhaverights = TRUE;
@@ -87,6 +89,9 @@ PACL _app_createaccesscontrollist (
 			// src: https://github.com/henrypp/simplewall/blob/v.3.1.1/src/wfp.cpp#L150
 			else if (RtlEqualSid (&ace->SidStart, &SeEveryoneSid))
 			{
+				if (ace->Mask == protect_rights && ace->Header.AceFlags == NO_INHERITANCE)
+					has_legacy_grant = TRUE;
+
 				if (((ace->Mask & ~(FWPM_ACTRL_CLASSIFY | FWPM_ACTRL_OPEN)) & (FWPM_GENERIC_EXECUTE | FWPM_GENERIC_READ)) != 0)
 					is_openforeveryone = TRUE;
 			}
@@ -95,40 +100,55 @@ PACL _app_createaccesscontrollist (
 		{
 			if (RtlEqualSid (&ace->SidStart, &SeEveryoneSid))
 			{
-				if (ace->Mask == (FWPM_ACTRL_WRITE | DELETE | WRITE_DAC | WRITE_OWNER))
+				if (ace->Mask == protect_rights)
 					is_secured = TRUE;
 			}
 		}
 	}
 
-	if (is_openforeveryone || is_currentuserhaverights || is_secured != is_secure)
+	if (!is_openforeveryone && !is_currentuserhaverights && !has_legacy_grant && is_secured == is_secure)
+		return NULL;
+
+	acl_copy = LocalAlloc (LMEM_FIXED, acl->AclSize);
+
+	if (!acl_copy)
+		return NULL;
+
+	RtlCopyMemory (acl_copy, acl, acl->AclSize);
+
+	// Toggle only simplewall's protection ACE and remove grants left by older releases.
+	for (DWORD i = acl_copy->AceCount; i != 0; i--)
 	{
-		// revoke current user access rights
-		if (is_currentuserhaverights)
-			_app_setexplicitaccess (&ea[count++], NO_INHERITANCE, REVOKE_ACCESS, 0, config.builtin_current_sid);
+		if (!GetAce (acl_copy, i - 1, (PVOID_PTR)&ace))
+			continue;
 
-		// revoke everyone access rights
-		if (is_openforeveryone)
-			_app_setexplicitaccess (&ea[count++], NO_INHERITANCE, REVOKE_ACCESS, 0, &SeEveryoneSid);
-
-		// secure filter from deletion
-		_app_setexplicitaccess (
-			&ea[count++],
-			is_secure ? CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE : NO_INHERITANCE,
-			is_secure ? DENY_ACCESS : GRANT_ACCESS,
-			FWPM_ACTRL_WRITE | DELETE | WRITE_DAC | WRITE_OWNER,
-			&SeEveryoneSid
-		);
-
-		status = SetEntriesInAclW (count, ea, acl, &new_dacl);
-
-		if (status != ERROR_SUCCESS)
-			_r_log (LOG_LEVEL_ERROR, NULL, L"SetEntriesInAclW", NULL, status);
-
-		return new_dacl;
+		if ((ace->Header.AceType == ACCESS_ALLOWED_ACE_TYPE && ace->Header.AceFlags == NO_INHERITANCE) ||
+			(ace->Header.AceType == ACCESS_DENIED_ACE_TYPE && !is_secure))
+		{
+			if (ace->Mask == protect_rights && RtlEqualSid (&ace->SidStart, &SeEveryoneSid))
+				DeleteAce (acl_copy, i - 1);
+		}
 	}
 
-	return NULL;
+	if (is_currentuserhaverights)
+		_app_setexplicitaccess (&ea[count++], NO_INHERITANCE, REVOKE_ACCESS, 0, config.builtin_current_sid);
+
+	if (is_openforeveryone)
+		_app_setexplicitaccess (&ea[count++], NO_INHERITANCE, REVOKE_ACCESS, 0, &SeEveryoneSid);
+
+	if (is_secure && !is_secured)
+		_app_setexplicitaccess (&ea[count++], CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE, DENY_ACCESS, protect_rights, &SeEveryoneSid);
+
+	if (!count)
+		return acl_copy;
+
+	status = SetEntriesInAclW (count, ea, acl_copy, &new_dacl);
+	LocalFree (acl_copy);
+
+	if (status != ERROR_SUCCESS)
+		_r_log (LOG_LEVEL_ERROR, NULL, L"SetEntriesInAclW", NULL, status);
+
+	return new_dacl;
 }
 
 VOID _app_setexplicitaccess (
@@ -190,7 +210,7 @@ VOID _app_setenginesecurity (
 			// src: https://github.com/henrypp/simplewall/blob/v.2.3.13/src/main.cpp#L8354
 			// src: https://github.com/henrypp/simplewall/blob/v.2.4.6/src/main.cpp#L8815
 			// src: https://github.com/henrypp/simplewall/blob/v.3.0.5/src/wfp.cpp#L96
-			if (RtlEqualSid (&ace->SidStart, config.builtin_current_sid))
+			if (config.builtin_current_sid && RtlEqualSid (&ace->SidStart, config.builtin_current_sid))
 			{
 				if (ace->Mask == (FWPM_GENERIC_ALL | DELETE | WRITE_DAC | WRITE_OWNER))
 					is_currentuserhaverights = TRUE;
@@ -304,7 +324,7 @@ VOID _app_setprovidersecurity (
 	_In_ BOOLEAN is_secure
 )
 {
-	PSECURITY_DESCRIPTOR security_descriptor;
+	PSECURITY_DESCRIPTOR security_descriptor = NULL;
 	PSID sid_group, sid_owner;
 	PACL dacl, sacl, new_dacl;
 	ULONG status;
@@ -344,7 +364,7 @@ VOID _app_setsublayersecurity (
 	_In_ BOOLEAN is_secure
 )
 {
-	PSECURITY_DESCRIPTOR security_descriptor;
+	PSECURITY_DESCRIPTOR security_descriptor = NULL;
 	PSID sid_group, sid_owner;
 	PACL dacl, sacl, new_dacl;
 	ULONG status;
@@ -384,7 +404,7 @@ VOID _app_setcalloutsecurity (
 	_In_ BOOLEAN is_secure
 )
 {
-	PSECURITY_DESCRIPTOR security_descriptor;
+	PSECURITY_DESCRIPTOR security_descriptor = NULL;
 	PSID sid_group, sid_owner;
 	PACL dacl, sacl, new_dacl;
 	ULONG status;
@@ -426,7 +446,7 @@ VOID _app_setfiltersecurity (
 	_In_ ULONG line
 )
 {
-	PSECURITY_DESCRIPTOR security_descriptor;
+	PSECURITY_DESCRIPTOR security_descriptor = NULL;
 	PSID sid_group, sid_owner;
 	PACL dacl, sacl, new_dacl;
 	ULONG status;

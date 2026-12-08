@@ -25,6 +25,12 @@ VOID _app_timer_remove (
 	_Inout_ PITEM_APP ptr_app
 );
 
+VOID _app_timer_expire (
+	_In_ HWND hwnd,
+	_In_ ULONG app_hash,
+	_In_ PTP_TIMER timer
+);
+
 VOID NTAPI _app_timer_callback (
 	_Inout_ PTP_CALLBACK_INSTANCE instance,
 	_Inout_opt_ PVOID context,

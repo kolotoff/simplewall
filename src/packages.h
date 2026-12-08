@@ -27,6 +27,11 @@ VOID NTAPI _app_package_threadproc (
 	_In_ PVOID arglist
 );
 
+VOID _app_package_refresh (
+	_In_ HWND hwnd,
+	_In_ ENUM_TYPE_DATA type
+);
+
 VOID _app_package_getpackageslist (
 	_In_opt_ HWND hwnd
 );

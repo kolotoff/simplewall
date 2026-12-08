@@ -61,12 +61,12 @@ VOID _app_package_parsepath (
 	{
 		while (_r_xml_enumchilditemsbytagname (&xml_library, L"Application"))
 		{
-			if (FAILED (_r_xml_getattribute (&xml_library, L"Executable", &executable_sr)))
+			if (FAILED (_r_xml_getattribute (&xml_library, L"Executable", &executable_sr)) || !executable_sr.length)
 				continue;
 
 			_r_obj_movereference ((PVOID_PTR)&result_path, _r_obj_concatstringrefs (3, &path_string->sr, &separator_sr, &executable_sr));
 
-			if (_r_fs_isexists (&result_path->sr))
+			if (_r_fs_isexists (&result_path->sr) && !_r_fs_isdirectory (&result_path->sr))
 			{
 				_r_obj_swapreference ((PVOID_PTR)package_root_folder, result_path);
 				break;
@@ -95,7 +95,7 @@ VOID _app_package_getpackagebyname (
 	PR_BYTE package_sid = NULL;
 	PITEM_APP ptr_app;
 	WCHAR buffer[0x100];
-	HANDLE hsubkey;
+	HANDLE hsubkey = NULL;
 	LONG64 timestamp;
 	ULONG app_hash;
 	NTSTATUS status;
@@ -134,9 +134,7 @@ VOID _app_package_getpackagebyname (
 	if (real_path)
 		_app_package_parsepath (&real_path);
 
-	//_r_queuedlock_acquireexclusive (&lock_apps);
 	ptr_app = _app_addapplication (NULL, DATA_APP_UWP, package_sid_string, display_name, real_path);
-	//_r_queuedlock_releaseexclusive (&lock_apps);
 
 	if (ptr_app)
 	{
@@ -178,7 +176,7 @@ VOID _app_package_getpackagebysid (
 	PR_BYTE package_sid = NULL;
 	PITEM_APP ptr_app;
 	WCHAR buffer[0x100];
-	HANDLE hsubkey;
+	HANDLE hsubkey = NULL;
 	LONG64 timestamp = 0;
 	ULONG app_hash;
 	NTSTATUS status;
@@ -218,9 +216,7 @@ VOID _app_package_getpackagebysid (
 	if (real_path)
 		_app_package_parsepath (&real_path);
 
-	//_r_queuedlock_acquireexclusive (&lock_apps);
-	ptr_app = _app_addapplication (NULL, DATA_APP_UWP, key_name, display_name, NULL);
-	//_r_queuedlock_releaseexclusive (&lock_apps);
+	ptr_app = _app_addapplication (NULL, DATA_APP_UWP, key_name, display_name, real_path);
 
 	if (ptr_app)
 	{
@@ -256,134 +252,132 @@ VOID NTAPI _app_package_threadproc (
 	_In_ PVOID arglist
 )
 {
-	HANDLE hpackages_key = NULL, hservices_key = NULL, event_handle1 = NULL, event_handle2 = NULL, hevents[2] = {0};
-	PITEM_APP ptr_app = NULL;
-	IO_STATUS_BLOCK isb;
-	HWND hwnd;
-	LONG64 current_time;
-	ULONG_PTR enum_key = 0;
+	LPCWSTR paths[] = {
+		L"System\\CurrentControlSet\\Services",
+		L"Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages",
+	};
+	HANDLE roots[] = {HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER};
+	ENUM_TYPE_DATA types[] = {DATA_APP_SERVICE, DATA_APP_UWP};
+	ENUM_TYPE_DATA type, watch_types[RTL_NUMBER_OF (types)];
+	HANDLE events[RTL_NUMBER_OF (types)], keys[RTL_NUMBER_OF (types)];
+	HWND hwnd = (HWND)arglist;
+	ULONG count = 0, index;
 	ULONG flags = REG_NOTIFY_CHANGE_NAME;
+	BOOLEAN is_uwp_supported;
 	NTSTATUS status;
 
-	hwnd = (HWND)arglist;
+	is_uwp_supported = _r_sys_isosversiongreaterorequal (WINDOWS_8);
 
-	status = NtCreateEvent (&event_handle1, EVENT_ALL_ACCESS, NULL, NotificationEvent, FALSE);
-
-	if (!NT_SUCCESS (status))
-	{
-		_r_show_errormessage (hwnd, L"Could not create event!", NULL, status, ET_NATIVE);
-
-		return;
-	}
-
-	status = NtCreateEvent (&event_handle2, EVENT_ALL_ACCESS, NULL, NotificationEvent, FALSE);
-
-	if (!NT_SUCCESS (status))
-	{
-		_r_show_errormessage (hwnd, L"Could not create event!", NULL, status, ET_NATIVE);
-
-		NtClose (event_handle1); // do not left handle opened!
-
-		return;
-	}
-
-	hevents[0] = event_handle1;
-	hevents[1] = event_handle2;
-
-	status = _r_reg_openkey (&hservices_key, HKEY_LOCAL_MACHINE, L"System\\CurrentControlSet\\Services", 0, KEY_NOTIFY);
-
-	if (_r_sys_isosversiongreaterorequal (WINDOWS_8))
-	{
-		_r_reg_openkey (&hpackages_key, HKEY_CURRENT_USER, L"Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages", 0, KEY_NOTIFY);
-
+	if (is_uwp_supported)
 		flags |= REG_NOTIFY_THREAD_AGNOSTIC;
-	}
 
-	if (NT_SUCCESS (status))
+	for (ULONG i = 0; i < (is_uwp_supported ? RTL_NUMBER_OF (types) : 1); i++)
 	{
-		NtNotifyChangeKey (hservices_key, event_handle1, NULL, NULL, &isb, flags, TRUE, NULL, 0, TRUE);
+		status = _r_reg_openkey (&keys[count], roots[i], paths[i], 0, KEY_NOTIFY);
 
-		if (hpackages_key)
-			NtNotifyChangeKey (hpackages_key, event_handle2, NULL, NULL, &isb, flags, TRUE, NULL, 0, TRUE);
+		if (!NT_SUCCESS (status))
+			continue;
 
-		while (TRUE)
+		status = NtCreateEvent (&events[count], EVENT_MODIFY_STATE | SYNCHRONIZE, NULL, SynchronizationEvent, FALSE);
+
+		if (!NT_SUCCESS (status))
 		{
-			status = _r_sys_waitformultipleobjects (RTL_NUMBER_OF (hevents), hevents, INFINITE, FALSE);
-
-			if (status == STATUS_WAIT_0)
-			{
-				_r_listview_deleteallitems (hwnd, IDC_APPS_SERVICE);
-
-				_app_package_getserviceslist (hwnd);
-
-				// add apps
-				current_time = _r_unixtime_now ();
-
-				enum_key = 0;
-
-				_r_queuedlock_acquireshared (&lock_apps);
-
-				while (_r_obj_enumhashtablepointer (apps_table, (PVOID_PTR)&ptr_app, NULL, &enum_key))
-				{
-					if (ptr_app->type == DATA_APP_SERVICE)
-					{
-						_app_listview_addappitem (hwnd, ptr_app);
-
-						// install timer
-						if (ptr_app->timer)
-							_app_timer_set (hwnd, ptr_app, ptr_app->timer - current_time);
-					}
-				}
-
-				_r_queuedlock_releaseshared (&lock_apps);
-
-				NtNotifyChangeKey (hservices_key, event_handle1, NULL, NULL, &isb, flags, TRUE, NULL, 0, TRUE); // reset
-			}
-			else if (status == STATUS_WAIT_1)
-			{
-				_r_listview_deleteallitems (hwnd, IDC_APPS_UWP);
-
-				_app_package_getpackageslist (hwnd);
-
-				// add apps
-				current_time = _r_unixtime_now ();
-
-				enum_key = 0;
-
-				_r_queuedlock_acquireshared (&lock_apps);
-
-				while (_r_obj_enumhashtablepointer (apps_table, (PVOID_PTR)&ptr_app, NULL, &enum_key))
-				{
-					if (ptr_app->type == DATA_APP_UWP)
-					{
-						_app_listview_addappitem (hwnd, ptr_app);
-
-						// install timer
-						if (ptr_app->timer)
-							_app_timer_set (hwnd, ptr_app, ptr_app->timer - current_time);
-					}
-				}
-
-				_r_queuedlock_releaseshared (&lock_apps);
-
-				if (hpackages_key)
-					NtNotifyChangeKey (hpackages_key, event_handle2, NULL, NULL, &isb, flags, TRUE, NULL, 0, TRUE); // reset
-			}
-			else
-			{
-				break;
-			}
+			NtClose (keys[count]);
+			_r_log (LOG_LEVEL_ERROR, NULL, L"NtCreateEvent", paths[i], status);
+			continue;
 		}
+
+		if (RegNotifyChangeKeyValue ((HKEY)keys[count], TRUE, flags, events[count], TRUE) != ERROR_SUCCESS)
+		{
+			NtClose (keys[count]);
+			NtClose (events[count]);
+			continue;
+		}
+
+		watch_types[count++] = types[i];
 	}
 
-	if (hservices_key)
-		NtClose (hservices_key);
+	while (count)
+	{
+		status = _r_sys_waitformultipleobjects (count, events, INFINITE, FALSE);
 
-	if (hpackages_key)
-		NtClose (hpackages_key);
+		if (status < STATUS_WAIT_0 || status >= STATUS_WAIT_0 + (NTSTATUS)count)
+			break;
 
-	NtClose (event_handle1);
-	NtClose (event_handle2);
+		index = (ULONG)(status - STATUS_WAIT_0);
+		type = watch_types[index];
+
+		if (RegNotifyChangeKeyValue ((HKEY)keys[index], TRUE, flags, events[index], TRUE) != ERROR_SUCCESS)
+		{
+			NtClose (keys[index]);
+			NtClose (events[index]);
+			count -= 1;
+			keys[index] = keys[count];
+			events[index] = events[count];
+			watch_types[index] = watch_types[count];
+		}
+
+		if (!PostMessageW (hwnd, WM_PACKAGE_CHANGED, (WPARAM)type, 0))
+			break;
+	}
+
+	for (ULONG i = 0; i < count; i++)
+	{
+		NtClose (keys[i]);
+		NtClose (events[i]);
+	}
+}
+
+VOID _app_package_refresh (
+	_In_ HWND hwnd,
+	_In_ ENUM_TYPE_DATA type
+)
+{
+	PITEM_APP ptr_app;
+	PR_LIST apps;
+	ULONG_PTR enum_key = 0;
+	LONG64 current_time;
+	INT listview_id;
+
+	if (type == DATA_APP_SERVICE)
+	{
+		_app_package_getserviceslist (hwnd);
+	}
+	else if (type == DATA_APP_UWP)
+	{
+		_app_package_getpackageslist (hwnd);
+	}
+	else
+	{
+		return;
+	}
+
+	listview_id = _app_listview_getbytype (type);
+	apps = _r_obj_createlist (0x10, &_r_obj_dereference);
+
+	_r_queuedlock_acquireshared (&lock_apps);
+
+	while (_r_obj_enumhashtablepointer (apps_table, (PVOID_PTR)&ptr_app, NULL, &enum_key))
+	{
+		if (ptr_app->type == type)
+			_r_obj_addlistitem (apps, _r_obj_reference (ptr_app), NULL);
+	}
+
+	_r_queuedlock_releaseshared (&lock_apps);
+
+	_r_listview_deleteallitems (hwnd, listview_id);
+	current_time = _r_unixtime_now ();
+
+	for (ULONG_PTR i = 0; i < _r_obj_getlistsize (apps); i++)
+	{
+		ptr_app = (PITEM_APP)_r_obj_getlistitem (apps, i);
+		_app_listview_addappitem (hwnd, ptr_app);
+
+		if (ptr_app->timer)
+			_app_timer_set (hwnd, ptr_app, ptr_app->timer - current_time);
+	}
+
+	_r_obj_dereference (apps);
 }
 
 VOID _app_package_getpackageslist (
@@ -454,22 +448,109 @@ VOID _app_package_getpackageslist (
 	}
 }
 
+static VOID _app_package_addservice (
+	_In_ HANDLE hservices_key,
+	_In_ LPENUM_SERVICE_STATUS_PROCESS service,
+	_In_ BOOLEAN is_collect_instances
+)
+{
+	PR_STRING converted_path, name_string, service_name, service_path;
+	PVOID service_sd = NULL;
+	R_STRINGREF dummy_filename;
+	PR_BYTE service_sid;
+	EXPLICIT_ACCESS ea;
+	PITEM_APP ptr_app;
+	HANDLE hkey;
+	LONG64 service_timestamp;
+	ULONG sd_length, service_type;
+	NTSTATUS status;
+
+	if (_app_isappfound (_r_str_gethash2 (service->lpServiceName, TRUE)))
+		return;
+
+	status = _r_reg_openkey (&hkey, hservices_key, service->lpServiceName, 0, KEY_READ);
+
+	if (!NT_SUCCESS (status))
+		return;
+
+	if (!is_collect_instances)
+	{
+		status = _r_reg_queryulong (hkey, L"Type", &service_type);
+
+		if (!NT_SUCCESS (status) || (service_type & SERVICE_USERSERVICE_INSTANCE))
+			goto CleanupExit;
+	}
+
+	status = _r_reg_querystring (hkey, L"ImagePath", &service_path, NULL);
+
+	if (!NT_SUCCESS (status))
+		goto CleanupExit;
+
+	_r_path_parsecommandlinefuzzy (&service_path->sr, &dummy_filename, NULL, &converted_path);
+
+	if (converted_path)
+	{
+		_r_obj_movereference ((PVOID_PTR)&service_path, converted_path);
+	}
+	else
+	{
+		_r_obj_movereference ((PVOID_PTR)&service_path, _r_path_dospathfromnt (&service_path->sr));
+	}
+
+	status = _r_sys_getservicesid (&service_sid, service->lpServiceName);
+
+	if (NT_SUCCESS (status))
+	{
+		// WFP checks for FWP_ACTRL_MATCH_FILTER access in the self-relative descriptor.
+		_app_setexplicitaccess (&ea, NO_INHERITANCE, GRANT_ACCESS, FWP_ACTRL_MATCH_FILTER, (PSID)(service_sid->buffer));
+		status = BuildSecurityDescriptorW (NULL, NULL, 1, &ea, 0, NULL, NULL, &sd_length, &service_sd);
+
+		if (status == ERROR_SUCCESS && service_sd)
+		{
+			service_name = _r_obj_createstring (service->lpServiceName);
+			name_string = _r_obj_createstring (service->lpDisplayName);
+
+			ptr_app = _app_addapplication (NULL, DATA_APP_SERVICE, service_name, name_string, service_path);
+
+			if (ptr_app)
+			{
+				status = _r_reg_queryinfo (hkey, NULL, &service_timestamp);
+
+				if (NT_SUCCESS (status))
+					_app_setappinfo (ptr_app, INFO_TIMESTAMP, &service_timestamp);
+
+				_app_setappinfo (ptr_app, INFO_BYTES_DATA, _r_obj_createbyte_ex ((LPCSTR)service_sd, sd_length));
+				_r_obj_dereference (ptr_app);
+			}
+
+			_r_obj_dereference (service_name);
+			_r_obj_dereference (name_string);
+			LocalFree (service_sd);
+		}
+
+		_r_obj_dereference (service_sid);
+	}
+
+	if (service_path)
+		_r_obj_dereference (service_path);
+
+CleanupExit:
+
+	NtClose (hkey);
+}
+
 VOID _app_package_getserviceslist (
 	_In_opt_ HWND hwnd
 )
 {
-	PR_STRING converted_path, name_string, service_name, service_path;
-	LPENUM_SERVICE_STATUS_PROCESS service, services;
-	PVOID buffer, service_sd = NULL;
-	R_STRINGREF dummy_filename;
-	WCHAR general_key[0x100];
-	PR_BYTE service_sid;
-	EXPLICIT_ACCESS ea;
-	PITEM_APP ptr_app;
+	LPCWSTR services_path = L"SYSTEM\\CurrentControlSet\\Services";
+	LPENUM_SERVICE_STATUS_PROCESS services;
 	SC_HANDLE hsvcmgr;
-	HANDLE hkey;
-	LONG64 service_timestamp;
-	ULONG buffer_size, return_length, sd_length, services_returned, service_type = SERVICE_WIN32_OWN_PROCESS | SERVICE_WIN32_SHARE_PROCESS;
+	HANDLE hservices_key;
+	ULONG buffer_size = 0x40000, resume_handle = 0, return_length, services_returned;
+	ULONG service_type = SERVICE_WIN32_OWN_PROCESS | SERVICE_WIN32_SHARE_PROCESS;
+	BOOLEAN is_collect_instances = TRUE;
+	BOOL is_complete;
 	NTSTATUS status;
 
 	hsvcmgr = OpenSCManagerW (NULL, NULL, SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE);
@@ -488,144 +569,41 @@ VOID _app_package_getserviceslist (
 		return;
 	}
 
-	// win10+
-	if (_r_sys_isosversiongreaterorequal (WINDOWS_10))
-	{
-		service_type |= SERVICE_INTERACTIVE_PROCESS | SERVICE_USER_SERVICE;
+	status = _r_reg_openkey (&hservices_key, HKEY_LOCAL_MACHINE, services_path, 0, KEY_ENUMERATE_SUB_KEYS);
 
-		if (_r_config_getboolean (L"IsCollectUserServiceInstance", FALSE, NULL))
-			service_type |= SERVICE_USERSERVICE_INSTANCE;
-	}
-
-	buffer_size = PR_SIZE_BUFFER;
-	buffer = _r_mem_allocate (buffer_size);
-
-	if (!EnumServicesStatusExW (hsvcmgr, SC_ENUM_PROCESS_INFO, service_type, SERVICE_STATE_ALL, (PBYTE)buffer, buffer_size, &return_length, &services_returned, NULL, NULL))
-	{
-		if (NtLastError () == ERROR_MORE_DATA)
-		{
-			// reallocate new buffer
-			buffer_size += return_length;
-			buffer = _r_mem_reallocate (buffer, buffer_size);
-
-			// now query again for services
-			if (!EnumServicesStatusExW (hsvcmgr, SC_ENUM_PROCESS_INFO, service_type, SERVICE_STATE_ALL, (PBYTE)buffer, buffer_size, &return_length, &services_returned, NULL, NULL))
-			{
-				_r_mem_free (buffer); // cleanup!
-
-				buffer = NULL;
-			}
-		}
-		else
-		{
-			_r_mem_free (buffer); // cleanup!
-
-			buffer = NULL;
-		}
-	}
-
-	if (!buffer)
+	if (!NT_SUCCESS (status))
 	{
 		CloseServiceHandle (hsvcmgr);
 		return;
 	}
 
-	// now traverse each service to get information
-	services = (LPENUM_SERVICE_STATUS_PROCESS)buffer;
-
-	for (ULONG i = 0; i < services_returned; i++)
+	// win10+
+	if (_r_sys_isosversiongreaterorequal (WINDOWS_10))
 	{
-		service = &services[i];
+		service_type |= SERVICE_INTERACTIVE_PROCESS | SERVICE_USER_SERVICE;
+		is_collect_instances = _r_config_getboolean (L"IsCollectUserServiceInstance", FALSE, NULL);
 
-		if (_app_isappfound (_r_str_gethash2 (service->lpServiceName, TRUE)))
-			continue;
-
-		_r_str_printf (general_key, RTL_NUMBER_OF (general_key), L"SYSTEM\\CurrentControlSet\\Services\\%s", service->lpServiceName);
-
-		status = _r_reg_openkey (&hkey, HKEY_LOCAL_MACHINE, general_key, 0, KEY_READ);
-
-		if (!NT_SUCCESS (status))
-			continue;
-
-		// skip userservice instances service types (win10+)
-		if (_r_sys_isosversiongreaterorequal (WINDOWS_10) && !_r_config_getboolean (L"IsCollectUserServiceInstance", FALSE, NULL))
-		{
-			status = _r_reg_queryulong (hkey, L"Type", &service_type);
-
-			if (!NT_SUCCESS (status) || (service_type & SERVICE_USERSERVICE_INSTANCE) != 0)
-			{
-				NtClose (hkey);
-				continue;
-			}
-		}
-
-		// query service path
-		status = _r_reg_querystring (hkey, L"ImagePath", &service_path, NULL);
-
-		if (NT_SUCCESS (status))
-		{
-			_r_path_parsecommandlinefuzzy (&service_path->sr, &dummy_filename, NULL, &converted_path);
-
-			if (converted_path)
-			{
-				_r_obj_movereference ((PVOID_PTR)&service_path, converted_path);
-			}
-			else
-			{
-				_r_obj_movereference ((PVOID_PTR)&service_path, _r_path_dospathfromnt (&service_path->sr));
-			}
-
-			// query service sid
-			status = _r_sys_getservicesid (&service_sid, service->lpServiceName);
-
-			if (NT_SUCCESS (status))
-			{
-				// when evaluating SECURITY_DESCRIPTOR conditions, the filter engine checks for FWP_ACTRL_MATCH_FILTER access.
-				// if the DACL grants access, it does not mean that the traffic is allowed; it just means that the condition
-				// evaluates to true. likewise if it denies access, the condition evaluates to FALSE.
-				_app_setexplicitaccess (&ea, NO_INHERITANCE, GRANT_ACCESS, FWP_ACTRL_MATCH_FILTER, (PSID)(service_sid->buffer));
-
-				// security descriptors must be in self-relative form (i.e., contiguous). the security descriptor returned
-				// by BuildSecurityDescriptorW is already self-relative, but if you're using another mechanism to build
-				// the descriptor, you may have to convert it. see MakeSelfRelativeSD for details.
-				status = BuildSecurityDescriptorW (NULL, NULL, 1, &ea, 0, NULL, NULL, &sd_length, &service_sd);
-
-				if (status == ERROR_SUCCESS && service_sd)
-				{
-					service_name = _r_obj_createstring (service->lpServiceName);
-					name_string = _r_obj_createstring (service->lpDisplayName);
-
-					ptr_app = _app_addapplication (NULL, DATA_APP_SERVICE, service_name, name_string, service_path);
-
-					if (ptr_app)
-					{
-						// query service timestamp
-						status = _r_reg_queryinfo (hkey, NULL, &service_timestamp);
-
-						if (NT_SUCCESS (status))
-							_app_setappinfo (ptr_app, INFO_TIMESTAMP, &service_timestamp);
-
-						_app_setappinfo (ptr_app, INFO_BYTES_DATA, _r_obj_createbyte_ex ((LPCSTR)service_sd, sd_length));
-
-						_r_obj_dereference (ptr_app);
-					}
-
-					_r_obj_dereference (service_name);
-					_r_obj_dereference (name_string);
-
-					LocalFree (service_sd);
-				}
-
-				_r_obj_dereference (service_sid);
-			}
-
-			_r_obj_dereference (service_path);
-		}
-
-		NtClose (hkey);
+		if (is_collect_instances)
+			service_type |= SERVICE_USERSERVICE_INSTANCE;
 	}
 
-	CloseServiceHandle (hsvcmgr);
+	// The SCM returns at most 256 KiB per call.
+	services = (LPENUM_SERVICE_STATUS_PROCESS)_r_mem_allocate (buffer_size);
 
-	_r_mem_free (buffer);
+	do
+	{
+		is_complete = EnumServicesStatusExW (hsvcmgr, SC_ENUM_PROCESS_INFO, service_type, SERVICE_STATE_ALL, (PBYTE)services,
+			buffer_size, &return_length, &services_returned, &resume_handle, NULL);
+
+		if (!is_complete && NtLastError () != ERROR_MORE_DATA)
+			break;
+
+		for (ULONG i = 0; i < services_returned; i++)
+			_app_package_addservice (hservices_key, &services[i], is_collect_instances);
+	}
+	while (!is_complete && resume_handle);
+
+	_r_mem_free (services);
+	NtClose (hservices_key);
+	CloseServiceHandle (hsvcmgr);
 }

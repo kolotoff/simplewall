@@ -199,7 +199,6 @@ typedef struct _STATIC_DATA
 	HBITMAP hbmp_block;
 
 	HANDLE hmonitor_thread;
-	HANDLE hnotify_evt;
 
 	HFONT wnd_font;
 	HFONT hfont;
@@ -481,6 +480,7 @@ typedef struct _ITEM_CONTEXT
 {
 	HWND hwnd;
 	INT listview_id;
+	BOOLEAN is_change_windows_firewall;
 
 	union
 	{

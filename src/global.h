@@ -102,6 +102,15 @@ DECLSPEC_SELECTANY const LONG64 timer_array[] =
 #endif // !FWP_DIRECTION_FORWARD2
 
 #define WM_NOTIFICATION (WM_APP + 21)
+#define WM_LOG_ENTRY (WM_APP + 22)
+#define WM_PACKAGE_CHANGED (WM_APP + 23)
+#define WM_NETWORK_UPDATE (WM_APP + 24)
+#define WM_APP_TIMER_EXPIRED (WM_APP + 25)
+#define WM_NOTIFY_DETAILS (WM_APP + 26)
+
+#define TIMER_WAIT_FOR_FILTERS 2
+
+DECLSPEC_SELECTANY volatile LONG wfp_pending = 0;
 
 #include "controls.h"
 #include "db.h"

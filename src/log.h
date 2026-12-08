@@ -43,10 +43,6 @@ VOID _app_loginit (
 	_In_ BOOLEAN is_install
 );
 
-VOID _app_loginitfile (
-	_In_ HANDLE hfile
-);
-
 ULONG _app_getloghash (
 	_In_ PITEM_LOG ptr_log
 );
@@ -61,13 +57,11 @@ BOOLEAN _app_islogfound (
 	_In_ ULONG log_hash
 );
 
-BOOLEAN _app_logislimitreached (
-	_In_ HANDLE hfile
-);
+BOOLEAN _app_loghasfile ();
 
-VOID _app_logclear (
-	_In_opt_ HANDLE hfile
-);
+VOID _app_logflush ();
+
+VOID _app_logclear ();
 
 VOID _app_logclear_ui (
 	_In_ HWND hwnd

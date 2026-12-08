@@ -3,6 +3,24 @@
 
 #include "global.h"
 
+static R_QUEUED_LOCK timer_lock = PR_QUEUED_LOCK_INIT;
+
+static VOID _app_timer_close (
+	_Inout_ PITEM_APP ptr_app
+)
+{
+	PTP_TIMER timer;
+
+	timer = ptr_app->htimer;
+	ptr_app->htimer = NULL;
+
+	if (timer)
+	{
+		TpSetTimer (timer, NULL, 0, 0);
+		TpReleaseTimer (timer);
+	}
+}
+
 BOOLEAN _app_istimersactive ()
 {
 	PITEM_APP ptr_app = NULL;
@@ -29,10 +47,13 @@ BOOLEAN _app_istimerset (
 	_In_ PITEM_APP ptr_app
 )
 {
-	if (!ptr_app->htimer)
-		return FALSE;
+	BOOLEAN is_set;
 
-	return !!IsThreadpoolTimerSet (ptr_app->htimer);
+	_r_queuedlock_acquireshared (&timer_lock);
+	is_set = ptr_app->htimer && IsThreadpoolTimerSet (ptr_app->htimer);
+	_r_queuedlock_releaseshared (&timer_lock);
+
+	return is_set;
 }
 
 VOID _app_timer_set (
@@ -43,63 +64,41 @@ VOID _app_timer_set (
 {
 	LARGE_INTEGER timestamp;
 	FILETIME file_time;
-	PTP_TIMER htimer;
 	LONG64 current_time;
-	BOOLEAN is_created = FALSE;
-	NTSTATUS status;
+	NTSTATUS status = STATUS_SUCCESS;
 
 	if (seconds <= 0)
 	{
-		_app_timer_reset (NULL, ptr_app, TRUE);
+		_app_timer_reset (hwnd, ptr_app, TRUE);
+		return;
 	}
-	else
+
+	current_time = _r_unixtime_now ();
+	_r_unixtime_to_filetime (&file_time, current_time + seconds);
+	_r_calc_filetime2largeinteger (&timestamp, &file_time);
+
+	_r_queuedlock_acquireexclusive (&timer_lock);
+
+	if (!ptr_app->htimer)
+		status = TpAllocTimer (&ptr_app->htimer, &_app_timer_callback, ULongToPtr (ptr_app->app_hash), NULL);
+
+	if (NT_SUCCESS (status))
 	{
-		current_time = _r_unixtime_now ();
+		ptr_app->is_enabled = TRUE;
+		ptr_app->timer = current_time + seconds;
+		TpSetTimer (ptr_app->htimer, &timestamp, 0, 0);
+	}
 
-		_r_unixtime_to_filetime (&file_time, current_time + seconds);
+	_r_queuedlock_releaseexclusive (&timer_lock);
 
-		_r_calc_filetime2largeinteger (&timestamp, &file_time);
+	if (!NT_SUCCESS (status))
+	{
+		_app_timer_reset (NULL, ptr_app, TRUE);
 
-		if (ptr_app->htimer)
-		{
-			TpSetTimer (ptr_app->htimer, &timestamp, 0, 0);
-
-			is_created = TRUE;
-		}
+		if (hwnd)
+			_r_show_errormessage (hwnd, L"Could not allocate timer!", NULL, status, ET_NATIVE);
 		else
-		{
-			status = TpAllocTimer (&htimer, &_app_timer_callback, ULongToPtr (ptr_app->app_hash), NULL);
-
-			if (NT_SUCCESS (status))
-			{
-				TpSetTimer (htimer, &timestamp, 0, 0);
-
-				ptr_app->htimer = htimer;
-
-				is_created = TRUE;
-			}
-			else
-			{
-				if (hwnd)
-				{
-					_r_show_errormessage (hwnd, L"Could not allocate timer!", NULL, status, ET_NATIVE);
-				}
-				else
-				{
-					_r_log (LOG_LEVEL_ERROR, NULL, L"TpAllocTimer", NULL, status);
-				}
-			}
-		}
-
-		if (is_created)
-		{
-			ptr_app->is_enabled = TRUE;
-			ptr_app->timer = (current_time + seconds);
-		}
-		else
-		{
-			_app_timer_reset (NULL, ptr_app, TRUE);
-		}
+			_r_log (LOG_LEVEL_ERROR, NULL, L"TpAllocTimer", NULL, status);
 	}
 
 	if (hwnd)
@@ -112,16 +111,17 @@ VOID _app_timer_reset (
 	_In_ BOOLEAN is_destroyfilters
 )
 {
-	if (is_destroyfilters && _wfp_isfiltersinstalled ())
-		_wfp_destroyfilters_array (_wfp_getenginehandle (), ptr_app->guids, DBG_ARG);
+	_r_queuedlock_acquireexclusive (&timer_lock);
 
 	ptr_app->is_enabled = FALSE;
 	ptr_app->is_haveerrors = FALSE;
-
 	ptr_app->timer = 0;
+	_app_timer_close (ptr_app);
 
-	if (_app_istimerset (ptr_app))
-		_app_timer_remove (ptr_app);
+	_r_queuedlock_releaseexclusive (&timer_lock);
+
+	if (is_destroyfilters && _wfp_isfiltersinstalled ())
+		_wfp_destroyfilters_array (_wfp_getenginehandle (), ptr_app->guids, DBG_ARG);
 
 	if (hwnd)
 		_app_listview_updateitemby_param (hwnd, ptr_app->app_hash, TRUE);
@@ -131,14 +131,9 @@ VOID _app_timer_remove (
 	_Inout_ PITEM_APP ptr_app
 )
 {
-	PTP_TIMER current_timer;
-
-	current_timer = ptr_app->htimer;
-
-	ptr_app->htimer = NULL;
-
-	if (current_timer)
-		TpReleaseTimer (current_timer);
+	_r_queuedlock_acquireexclusive (&timer_lock);
+	_app_timer_close (ptr_app);
+	_r_queuedlock_releaseexclusive (&timer_lock);
 }
 
 VOID NTAPI _app_timer_callback (
@@ -147,26 +142,56 @@ VOID NTAPI _app_timer_callback (
 	_Inout_ PTP_TIMER timer
 )
 {
+	HWND hwnd;
+
+	hwnd = _r_app_gethwnd ();
+
+	if (hwnd)
+		PostMessageW (hwnd, WM_APP_TIMER_EXPIRED, PtrToUlong (context), (LPARAM)timer);
+}
+
+VOID _app_timer_expire (
+	_In_ HWND hwnd,
+	_In_ ULONG app_hash,
+	_In_ PTP_TIMER timer
+)
+{
 	WCHAR buffer[0x100];
 	PR_STRING display_name;
 	PITEM_APP ptr_app;
-	HWND hwnd;
 	ULONG icon_id = NIIF_INFO;
-	HRESULT status;
+	BOOLEAN is_expired;
 
-	ptr_app = _app_getappitem (PtrToUlong (context));
+	ptr_app = _app_getappitem (app_hash);
 
 	if (!ptr_app)
 		return;
 
-	status = CoInitializeEx (NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+	_r_queuedlock_acquireexclusive (&timer_lock);
 
-	hwnd = _r_app_gethwnd ();
+	is_expired = ptr_app->htimer == timer && ptr_app->timer > 0 && ptr_app->timer <= _r_unixtime_now ();
 
-	_app_timer_reset (hwnd, ptr_app, TRUE);
+	if (is_expired)
+	{
+		ptr_app->is_enabled = FALSE;
+		ptr_app->is_haveerrors = FALSE;
+		ptr_app->timer = 0;
+		_app_timer_close (ptr_app);
+	}
 
-	if (hwnd)
-		_app_listview_updateby_id (hwnd, ptr_app->type, PR_UPDATE_TYPE | PR_UPDATE_FORCE);
+	_r_queuedlock_releaseexclusive (&timer_lock);
+
+	if (!is_expired)
+	{
+		_r_obj_dereference (ptr_app);
+		return;
+	}
+
+	if (_wfp_isfiltersinstalled ())
+		_wfp_destroyfilters_array (_wfp_getenginehandle (), ptr_app->guids, DBG_ARG);
+
+	_app_listview_updateitemby_param (hwnd, app_hash, TRUE);
+	_app_listview_updateby_id (hwnd, ptr_app->type, PR_UPDATE_TYPE | PR_UPDATE_FORCE);
 
 	_app_profile_save (hwnd);
 
@@ -184,9 +209,6 @@ VOID NTAPI _app_timer_callback (
 		if (display_name)
 			_r_obj_dereference (display_name);
 	}
-
-	if (status == S_OK || status == S_FALSE)
-		CoUninitialize ();
 
 	_r_obj_dereference (ptr_app);
 }

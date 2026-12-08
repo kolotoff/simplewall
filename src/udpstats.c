@@ -32,14 +32,25 @@ static VOID udp_initialize_properties (
 
 // select a bound socket, not a remote flow. UDP listeners may use wildcard addresses and IPv6 sockets may receive IPv4. never credit two rows for one event.
 static INT udp_match (
-	_In_ const PUDP_ENDPOINT endpoint,
+	_In_ const UDP_ENTRY *entry,
+	_In_ ULONG pid,
+	_In_ USHORT port,
 	_In_ ADDRESS_FAMILY af,
-	_In_ const PBYTE address
+	_In_ const PBYTE address,
+	_In_ ULONG scope_id,
+	_In_ ULONG64 timestamp
 )
 {
 	ULONG_PTR length;
 	const BYTE mapped[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF};
 	const BYTE zero[16] = {0};
+	const UDP_ENDPOINT *endpoint = &entry->endpoint;
+
+	if (endpoint->pid != pid || endpoint->port != port || timestamp < entry->since)
+		return 0;
+
+	if (af == AF_INET6 && scope_id != MAXDWORD && endpoint->scope_id != scope_id)
+		return 0;
 
 	if (endpoint->af == af)
 	{
@@ -53,7 +64,7 @@ static INT udp_match (
 	}
 	else if (af == AF_INET && endpoint->af == AF_INET6)
 	{
-		if (RtlEqualMemory (endpoint->address, mapped, 12) && !RtlEqualMemory (endpoint->address + 12, address, 4)) // set correct sizes
+		if (RtlEqualMemory (endpoint->address, mapped, sizeof (mapped)) && RtlEqualMemory (endpoint->address + sizeof (mapped), address, 4))
 			return 2;
 
 		if (RtlEqualMemory (endpoint->address, zero, 16)) // set correct sizes
@@ -84,13 +95,7 @@ static VOID udp_account (
 
 	for (entry = stats->buckets[udp_bucket (pid, port)]; entry; entry = entry->next)
 	{
-		if (entry->endpoint.pid != pid || entry->endpoint.port != port)
-			continue;
-
-		if (af == AF_INET6 && scope_id != MAXDWORD && entry->endpoint.scope_id != scope_id)
-			continue;
-
-		candidate = udp_match (&entry->endpoint, af, address);
+		candidate = udp_match (entry, pid, port, af, address, scope_id, timestamp);
 
 		if (candidate > score)
 		{
@@ -104,7 +109,7 @@ static VOID udp_account (
 		}
 	}
 
-	if (best && !is_ambiguous && timestamp >= best->since)
+	if (best && !is_ambiguous)
 	{
 		if (error_code != ERROR_SUCCESS)
 			best->error_code = error_code;
@@ -125,7 +130,7 @@ static VOID udp_account (
 		// never silently attribute an event to one of several equally good rows
 		for (entry = stats->buckets[udp_bucket (pid, port)]; entry; entry = entry->next)
 		{
-			if (entry->endpoint.pid == pid && entry->endpoint.port == port && udp_match (&entry->endpoint, af, address) == score)
+			if (udp_match (entry, pid, port, af, address, scope_id, timestamp) == score)
 				entry->error_code = ERROR_INVALID_DATA;
 		}
 	}
@@ -423,10 +428,7 @@ NTSTATUS udp_stats_start (
 {
 	EVENT_TRACE_LOGFILEW logfile = {0};
 	UDP_TRACE_PROPERTIES properties;
-	OBJECT_ATTRIBUTES oa = {0};
 	R_ENVIRONMENT environment;
-	UNICODE_STRING us;
-	WCHAR buffer[0x80];
 	TRACEHANDLE hsession = 0;
 	NTSTATUS status;
 
@@ -437,28 +439,25 @@ NTSTATUS udp_stats_start (
 		return STATUS_ALREADY_INITIALIZED;
 
 	// a global semaphore distinguishes an orphan left by a crash from an active simplewall instance. never stop another tracing application's session.
-	_r_str_printf (buffer, RTL_NUMBER_OF (buffer), L"\\Sessions\\%u\\BaseNamedObjects\\%s", NtCurrentPeb ()->SessionId, UDP_SESSION_SEMAPHORE);
+	stats->hguard = CreateSemaphoreW (NULL, 1, 1, L"Global\\" UDP_SESSION_SEMAPHORE);
 
-	_r_obj_initializeunicodestring (&us, buffer);
-
-	InitializeObjectAttributes (&oa, &us, OBJ_CASE_INSENSITIVE | OBJ_OPENIF, NULL, NULL);
-
-	status = NtCreateSemaphore (&stats->hguard, SEMAPHORE_ALL_ACCESS, &oa, 1, 1);
-
-	if (NT_SUCCESS (status) || status == STATUS_OBJECT_NAME_COLLISION)
+	if (!stats->hguard)
 	{
-		status = _r_sys_waitforsingleobject (stats->hguard, 0);
-
-		stats->is_owns_guard = (status == STATUS_WAIT_0);
-
-		status = stats->is_owns_guard ? STATUS_SUCCESS : STATUS_ALREADY_INITIALIZED;
+		status = _r_sys_doserrortontstatus (NtLastError ());
+		goto fail;
 	}
-	else
+
+	status = _r_sys_waitforsingleobject (stats->hguard, 0);
+
+	if (status != STATUS_WAIT_0)
 	{
-		stats->hguard = NULL;
+		if (status == STATUS_TIMEOUT)
+			status = STATUS_ALREADY_INITIALIZED;
 
 		goto fail;
 	}
+
+	stats->is_owns_guard = TRUE;
 
 	udp_initialize_properties (&properties);
 

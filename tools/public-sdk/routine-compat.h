@@ -403,7 +403,4 @@ static inline PLARGE_INTEGER _r_sys_gettimestamp (PLARGE_INTEGER timestamp)
 	NtQuerySystemTime (timestamp);
 	return timestamp;
 }
-
-// Add app consumes one path. Use the public SDK's single-selection dialog.
-#define PR_FILEDIALOG_MULTISELECT 0
 #endif

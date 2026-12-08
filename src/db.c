@@ -21,6 +21,9 @@ VOID _app_db_destroy (
 	if (db_info->bytes)
 		_r_obj_clearreference ((PVOID_PTR)&db_info->bytes);
 
+	if (db_info->hash)
+		_r_obj_clearreference ((PVOID_PTR)&db_info->hash);
+
 	_r_xml_destroylibrary (&db_info->xml_library);
 }
 
@@ -317,6 +320,11 @@ VOID _app_db_parse_rule (
 		return;
 
 	rule_remote = _r_xml_getattribute_string (&db_info->xml_library, L"rule");
+
+	// Older internal profiles used this spelling for Printer Service.
+	if (!rule_remote && type == DATA_RULE_SYSTEM)
+		rule_remote = _r_xml_getattribute_string (&db_info->xml_library, L"rule_remote");
+
 	rule_local = _r_xml_getattribute_string (&db_info->xml_library, L"rule_local");
 	comment = _r_xml_getattribute_string (&db_info->xml_library, L"comment");
 	direction = (FWP_DIRECTION)_r_xml_getattribute_long (&db_info->xml_library, L"dir");
@@ -423,7 +431,8 @@ VOID _app_db_parse_rule (
 
 			if (app_hash)
 			{
-				if ((ptr_rule->is_fordriver || ptr_rule->is_forservice) && _app_issystemhash (app_hash))
+				if ((ptr_rule->is_fordriver && app_hash == config.ntoskrnl_hash) ||
+					(ptr_rule->is_forservice && app_hash == config.svchost_hash))
 				{
 					_r_obj_dereference (path_string);
 					continue;
@@ -438,6 +447,10 @@ VOID _app_db_parse_rule (
 						app_hash = ptr_app->app_hash;
 
 						_r_obj_dereference (ptr_app);
+					}
+					else
+					{
+						app_hash = 0;
 					}
 				}
 
@@ -454,7 +467,7 @@ VOID _app_db_parse_rule (
 		}
 
 		// check if no app is added into rule, then disable it!
-		if (ptr_rule->is_enabled && _r_obj_isempty (ptr_rule->apps))
+		if (ptr_rule->is_enabled && !ptr_rule->is_fordriver && !ptr_rule->is_forservice && _r_obj_isempty (ptr_rule->apps))
 			ptr_rule->is_enabled = FALSE;
 	}
 
@@ -613,7 +626,13 @@ NTSTATUS _app_db_decodebody (
 	if (!NT_SUCCESS (status))
 		return status;
 
-	if (RtlEqualMemory (db_info->bytes->buffer, profile2_fourcc, sizeof (profile2_fourcc)))
+	if (_r_obj_isbyteempty (db_info->bytes))
+		return STATUS_NO_DATA_DETECTED;
+
+	if (db_info->bytes->length >= PR_SIZE_BUFFER_MINIMUM)
+		return STATUS_BUFFER_OVERFLOW;
+
+	if (db_info->bytes->length >= sizeof (profile2_fourcc) && RtlEqualMemory (db_info->bytes->buffer, profile2_fourcc, sizeof (profile2_fourcc)))
 		return STATUS_MORE_PROCESSING_REQUIRED;
 
 	// fix ARM64 crash that was introduced by M$ (issue #1228)
@@ -637,7 +656,7 @@ NTSTATUS _app_db_encodebody (
 	_Out_ PR_BYTE_PTR out_buffer
 )
 {
-	PR_BYTE body_bytes, bytes, hash_value, new_bytes = NULL;
+	PR_BYTE body_bytes, bytes, hash_value = NULL, new_bytes = NULL;
 	NTSTATUS status;
 
 	*out_buffer = NULL;
@@ -647,6 +666,12 @@ NTSTATUS _app_db_encodebody (
 	if (FAILED (status))
 		return status;
 
+	if (profile_type == PROFILE2_ID_PLAIN)
+	{
+		*out_buffer = bytes;
+		return STATUS_SUCCESS;
+	}
+
 	// generate body hash
 	status = _app_db_gethash (&bytes->sr, &hash_value);
 
@@ -655,13 +680,6 @@ NTSTATUS _app_db_encodebody (
 
 	switch (profile_type)
 	{
-		case PROFILE2_ID_PLAIN:
-		{
-			// plain text
-			new_bytes = _r_obj_reference (bytes);
-			break;
-		}
-
 		case PROFILE2_ID_COMPRESSED:
 		{
 			// compress body
@@ -700,7 +718,9 @@ NTSTATUS _app_db_encodebody (
 
 CleanupExit:
 
-	_r_obj_dereference (hash_value);
+	if (hash_value)
+		_r_obj_dereference (hash_value);
+
 	_r_obj_dereference (bytes);
 
 	return status;
@@ -764,6 +784,8 @@ NTSTATUS _app_db_decodebuffer (
 )
 {
 	ULONG attempts = 6;
+	UINT depth;
+	XmlNodeType node_type;
 	NTSTATUS status;
 
 	if (_r_obj_isbyteempty (db_info->bytes))
@@ -793,6 +815,11 @@ NTSTATUS _app_db_decodebuffer (
 	if (!_r_xml_findchildbytagname (&db_info->xml_library, L"root"))
 		return STATUS_DATA_ERROR;
 
+	status = IXmlReader_GetDepth (db_info->xml_library.reader, &depth);
+
+	if (FAILED (status) || depth != 0)
+		return STATUS_DATA_ERROR;
+
 	db_info->version = (ENUM_VERSION_XML)_r_xml_getattribute_long (&db_info->xml_library, L"version");
 	db_info->type = (ENUM_TYPE_XML)_r_xml_getattribute_long (&db_info->xml_library, L"type");
 	db_info->timestamp = _r_xml_getattribute_long64 (&db_info->xml_library, L"timestamp");
@@ -801,9 +828,19 @@ NTSTATUS _app_db_decodebuffer (
 	if (db_info->type != type)
 		return STATUS_OBJECT_TYPE_MISMATCH;
 
-	// validate version range
-	if (db_info->version < XML_VERSION_MINIMAL && db_info->version > XML_VERSION_MAXIMUM)
+	// Profiles before version 3 use the legacy app-list separator.
+	if (db_info->version < 1 || db_info->version > XML_VERSION_MAXIMUM)
 		return STATUS_FILE_NOT_SUPPORTED;
+
+	// XML Lite parses lazily. Read through the end before changing the profile.
+	do
+	{
+		status = IXmlReader_Read (db_info->xml_library.reader, &node_type);
+	}
+	while (status == S_OK);
+
+	if (status != S_FALSE)
+		return STATUS_DATA_ERROR;
 
 	return STATUS_SUCCESS;
 }
@@ -896,22 +933,95 @@ BOOLEAN _app_db_parse (
 }
 
 _Success_ (NT_SUCCESS (return))
+static NTSTATUS _app_db_replacefile (
+	_In_ PR_STRING path,
+	_In_ PR_BYTE bytes
+)
+{
+	IO_STATUS_BLOCK isb;
+	PR_STRING suffix, temp_path;
+	HANDLE hfile;
+	GUID guid;
+	ULONG attributes, writable_attributes;
+	BOOLEAN is_readonly_cleared = FALSE;
+	NTSTATUS status;
+
+	if (bytes->length > ULONG_MAX)
+		return STATUS_BUFFER_OVERFLOW;
+
+	_r_math_generateguid (&guid);
+	status = _r_str_fromguid (&suffix, &guid, TRUE);
+
+	if (!NT_SUCCESS (status))
+		return status;
+
+	temp_path = _r_obj_concatstrings (4, path->buffer, L".", suffix->buffer, L".tmp");
+	_r_obj_dereference (suffix);
+
+	status = _r_fs_createfile (&hfile, &temp_path->sr, FILE_CREATE, GENERIC_WRITE, 0, FILE_ATTRIBUTE_NORMAL, 0, FALSE, NULL);
+
+	if (NT_SUCCESS (status))
+	{
+		status = NtWriteFile (hfile, NULL, NULL, NULL, &isb, bytes->buffer, (ULONG)bytes->length, NULL, NULL);
+
+		if (NT_SUCCESS (status))
+			status = (isb.Information == bytes->length) ? _r_fs_flushfile (hfile) : STATUS_UNEXPECTED_IO_ERROR;
+
+		NtClose (hfile);
+
+		if (NT_SUCCESS (status))
+		{
+			// Preserve support for a read-only profile (issue #2048).
+			if (NT_SUCCESS (_r_fs_getattributes (&path->sr, &attributes)) && (attributes & FILE_ATTRIBUTE_READONLY))
+			{
+				writable_attributes = attributes & ~FILE_ATTRIBUTE_READONLY;
+				is_readonly_cleared = !!SetFileAttributesW (path->buffer, writable_attributes ? writable_attributes : FILE_ATTRIBUTE_NORMAL);
+			}
+
+			if (!MoveFileExW (temp_path->buffer, path->buffer, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+			{
+				status = NTSTATUS_FROM_WIN32 (NtLastError ());
+
+				if (is_readonly_cleared)
+					SetFileAttributesW (path->buffer, attributes);
+			}
+		}
+
+		if (!NT_SUCCESS (status))
+			_r_fs_deletefile (&temp_path->sr, NULL);
+	}
+
+	_r_obj_dereference (temp_path);
+
+	return status;
+}
+
+_Success_ (NT_SUCCESS (return))
 NTSTATUS _app_db_savetofile (
 	_Inout_ PDB_INFORMATION db_info,
 	_In_ PR_STRING path,
 	_In_ ENUM_VERSION_XML version,
 	_In_ ENUM_TYPE_XML type,
-	_In_ LONG64 timestamp
+	_In_ LONG64 timestamp,
+	_In_opt_ PR_STRING backup_path,
+	_Out_ PNTSTATUS backup_status
 )
 {
+	PR_BYTE new_bytes;
 	NTSTATUS status;
+
+	*backup_status = STATUS_SUCCESS;
 
 	status = _r_xml_createstream (&db_info->xml_library, NULL, 0x400);
 
 	if (FAILED (status))
 		return status;
 
-	_r_xml_writestartdocument (&db_info->xml_library);
+	status = IXmlWriter_WriteStartDocument (db_info->xml_library.writer, XmlStandalone_Omit);
+
+	if (FAILED (status))
+		return status;
+
 	_r_xml_writestartelement (&db_info->xml_library, L"root");
 
 	_r_xml_setattribute_long (&db_info->xml_library, L"version", version);
@@ -926,46 +1036,27 @@ NTSTATUS _app_db_savetofile (
 	_r_xml_writewhitespace (&db_info->xml_library, L"\r\n");
 	_r_xml_writeendelement (&db_info->xml_library);
 	_r_xml_writewhitespace (&db_info->xml_library, L"\r\n");
-	_r_xml_writeenddocument (&db_info->xml_library);
+	status = IXmlWriter_WriteEndDocument (db_info->xml_library.writer);
 
-	return _app_db_save_streamtofile (db_info, path);
-}
+	if (FAILED (status))
+		return status;
 
-_Success_ (NT_SUCCESS (return))
-NTSTATUS _app_db_save_streamtofile (
-	_Inout_ PDB_INFORMATION db_info,
-	_In_ PR_STRING path
-)
-{
-	PR_BYTE new_bytes;
-	HANDLE hfile;
-	ULONG attributes;
-	NTSTATUS status;
+	status = IXmlWriter_Flush (db_info->xml_library.writer);
 
-	// HACK!!! remove read-only attribute to fix STATUS_ACCESS_DENIED (issue #2048) [thx @jekesx]
-	if (_r_fs_isexists (&path->sr))
-	{
-		_r_fs_getattributes (&path->sr, &attributes);
-
-		if ((attributes & FILE_ATTRIBUTE_READONLY) == FILE_ATTRIBUTE_READONLY)
-			_r_fs_setattributes (&path->sr, NULL, attributes & ~FILE_ATTRIBUTE_READONLY);
-	}
-
-	status = _r_fs_createfile (&hfile, &path->sr, FILE_OVERWRITE_IF, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_ATTRIBUTE_NORMAL, 0, FALSE, NULL);
-
-	if (!NT_SUCCESS (status))
+	if (FAILED (status))
 		return status;
 
 	status = _app_db_encodebody (db_info, _app_getprofiletype (), &new_bytes);
 
-	if (NT_SUCCESS (status))
-	{
-		_r_fs_writefile (hfile, new_bytes->buffer, (ULONG)new_bytes->length);
+	if (!NT_SUCCESS (status))
+		return status;
 
-		_r_obj_dereference (new_bytes);
-	}
+	status = _app_db_replacefile (path, new_bytes);
 
-	NtClose (hfile);
+	if (NT_SUCCESS (status) && backup_path)
+		*backup_status = _app_db_replacefile (backup_path, new_bytes);
+
+	_r_obj_dereference (new_bytes);
 
 	return status;
 }
@@ -1040,7 +1131,7 @@ VOID _app_db_save_app (
 			_r_xml_setattribute_long64 (&db_info->xml_library, L"timestamp", ptr_app->timestamp);
 
 		// set timer (if presented)
-		if (ptr_app->timer && _app_istimerset (ptr_app))
+		if (ptr_app->timer)
 			_r_xml_setattribute_long64 (&db_info->xml_library, L"timer", ptr_app->timer);
 
 		// ffu!
@@ -1070,6 +1161,7 @@ VOID _app_db_save_rule (
 {
 	PITEM_RULE ptr_rule;
 	PR_STRING apps_string;
+	BOOLEAN is_enabled;
 
 	_app_db_writeelementstart (db_info, L"rules_custom");
 
@@ -1109,6 +1201,14 @@ VOID _app_db_save_rule (
 		if (ptr_rule->af != AF_UNSPEC)
 			_r_xml_setattribute_long (&db_info->xml_library, L"version", ptr_rule->af);
 
+		if (ptr_rule->is_forservice)
+			_r_xml_setattribute_boolean (&db_info->xml_library, L"is_services", TRUE);
+
+		if (ptr_rule->is_fordriver)
+			_r_xml_setattribute_boolean (&db_info->xml_library, L"is_kernel", TRUE);
+
+		is_enabled = (ptr_rule->is_enabled != 0);
+
 		// add apps attribute
 		if (!_r_obj_isempty (ptr_rule->apps))
 		{
@@ -1120,13 +1220,17 @@ VOID _app_db_save_rule (
 
 				_r_obj_dereference (apps_string);
 			}
+			else if (!ptr_rule->is_forservice && !ptr_rule->is_fordriver)
+			{
+				is_enabled = FALSE;
+			}
 		}
 
 		if (ptr_rule->action == FWP_ACTION_BLOCK)
 			_r_xml_setattribute_boolean (&db_info->xml_library, L"is_block", TRUE);
 
-		if (ptr_rule->is_enabled)
-			_r_xml_setattribute_boolean (&db_info->xml_library, L"is_enabled", !!ptr_rule->is_enabled);
+		if (is_enabled)
+			_r_xml_setattribute_boolean (&db_info->xml_library, L"is_enabled", TRUE);
 
 		_r_xml_writeendelement (&db_info->xml_library);
 	}

@@ -8,14 +8,20 @@
 typedef struct _ITEM_NETWORK_CONTEXT
 {
 	R_QUEUED_LOCK lock_network;
-	R_QUEUED_LOCK lock_checker;
 
 	PR_HASHTABLE network_ptr;
 	PR_HASHTABLE checker_ptr;
 
-	SW_UDP_STATS *udp_stats;
-
 	HWND hwnd;
+	HANDLE hstop_event;
+	HANDLE hthread;
+	volatile LONG is_update_pending;
+	PSW_UDP_STATS udp_stats;
+	BOOLEAN is_udp_requested;
+	BOOLEAN tcp4_complete;
+	BOOLEAN tcp6_complete;
+	BOOLEAN udp4_complete;
+	BOOLEAN udp6_complete;
 } ITEM_NETWORK_CONTEXT, *PITEM_NETWORK_CONTEXT;
 
 PITEM_NETWORK_CONTEXT _app_network_getcontext ();
@@ -39,18 +45,15 @@ PITEM_NETWORK _app_network_getitem (
 	_In_ ULONG network_hash
 );
 
-_Success_ (return != 0)
-ULONG _app_network_getappitem (
-	_In_ ULONG network_hash
-);
-
 ULONG _app_network_gethash (
 	_In_ ADDRESS_FAMILY af,
 	_In_ ULONG pid,
 	_In_opt_ LPCVOID remote_addr,
 	_In_opt_ ULONG remote_port,
+	_In_ ULONG remote_scope_id,
 	_In_opt_ LPCVOID local_addr,
 	_In_opt_ ULONG local_port,
+	_In_ ULONG local_scope_id,
 	_In_ UINT8 proto,
 	_In_opt_ ULONG state
 );

@@ -9,6 +9,8 @@ VOID NTAPI _app_dereferenceapp (
 {
 	PITEM_APP ptr_item = (PITEM_APP)entry;
 
+	_app_timer_remove (ptr_item);
+
 	if (ptr_item->display_name)
 		_r_obj_dereference (ptr_item->display_name);
 
@@ -1172,16 +1174,20 @@ BOOLEAN _app_setruletoapp (
 )
 {
 	INT listview_id;
+	BOOLEAN is_assigned;
 
 	if ((ptr_rule->is_fordriver || ptr_rule->is_forservice) && _app_issystemhash (ptr_app->app_hash))
 		return FALSE;
 
-	if (is_enable == (_r_obj_findhashtable (ptr_rule->apps, ptr_app->app_hash) != NULL))
+	is_assigned = (_r_obj_findhashtable (ptr_rule->apps, ptr_app->app_hash) != NULL);
+
+	if (is_enable == is_assigned && (!is_enable || ptr_rule->is_enabled))
 		return FALSE;
 
 	if (is_enable)
 	{
-		_r_obj_addhashtableitem (ptr_rule->apps, ptr_app->app_hash, NULL);
+		if (!is_assigned)
+			_r_obj_addhashtableitem (ptr_rule->apps, ptr_app->app_hash, NULL);
 
 		_app_ruleenable (ptr_rule, TRUE, TRUE);
 	}
@@ -1189,7 +1195,7 @@ BOOLEAN _app_setruletoapp (
 	{
 		_r_obj_removehashtableitem (ptr_rule->apps, ptr_app->app_hash);
 
-		if (_r_obj_isempty (ptr_rule->apps))
+		if (_r_obj_isempty (ptr_rule->apps) && !ptr_rule->is_fordriver && !ptr_rule->is_forservice)
 			_app_ruleenable (ptr_rule, FALSE, TRUE);
 	}
 
@@ -1219,7 +1225,7 @@ BOOLEAN _app_parsenetworkstring (
 	BYTE prefix_length;
 	ULONG status;
 
-	types = NET_STRING_IP_ADDRESS | NET_STRING_IP_ADDRESS_NO_SCOPE | NET_STRING_IP_SERVICE | NET_STRING_IP_NETWORK;
+	types = NET_STRING_IP_ADDRESS_NO_SCOPE | NET_STRING_IP_SERVICE_NO_SCOPE;
 
 	if (address->is_range)
 	{
@@ -1241,21 +1247,15 @@ BOOLEAN _app_parsenetworkstring (
 			return FALSE;
 		}
 
-		if (range_port2)
-		{
-			port = range_port2;
-		}
-		else if (range_port1)
-		{
-			port = range_port1;
-		}
-		else
-		{
-			port = 0;
-		}
+		if (ni.Format != ni_end.Format || (range_port1 && range_port2 && range_port1 != range_port2))
+			return FALSE;
+
+		port = range_port2 ? range_port2 : range_port1;
 	}
 	else
 	{
+		types |= NET_STRING_IP_NETWORK;
+
 		_r_str_copystring (rule_string, RTL_NUMBER_OF (rule_string), network_string);
 
 		status = ParseNetworkString (rule_string, types, &ni, &port, &prefix_length);
@@ -1280,16 +1280,20 @@ BOOLEAN _app_parsenetworkstring (
 
 			address->range.valueHigh.type = FWP_UINT32;
 			address->range.valueHigh.uint32 = _r_byteswap_ulong (ni_end.Ipv4Address.sin_addr.S_un.S_addr);
+
+			if (address->range.valueLow.uint32 > address->range.valueHigh.uint32)
+				return FALSE;
 		}
 		else
 		{
-			mask = 0;
+			if (prefix_length == (BYTE)-1)
+				prefix_length = 32;
 
-			if (ConvertLengthToIpv4Mask (prefix_length, &mask) == NOERROR)
-				mask = _r_byteswap_ulong (mask);
+			if (ConvertLengthToIpv4Mask (prefix_length, &mask) != NOERROR)
+				return FALSE;
 
 			address->addr4.addr = _r_byteswap_ulong (ni.Ipv4Address.sin_addr.S_un.S_addr);
-			address->addr4.mask = mask;
+			address->addr4.mask = _r_byteswap_ulong (mask);
 		}
 
 		return TRUE;
@@ -1298,6 +1302,9 @@ BOOLEAN _app_parsenetworkstring (
 	{
 		if (address->is_range)
 		{
+			if (memcmp (ni.Ipv6Address.sin6_addr.u.Byte, ni_end.Ipv6Address.sin6_addr.u.Byte, FWP_V6_ADDR_SIZE) > 0)
+				return FALSE;
+
 			address->range.valueLow.type = FWP_BYTE_ARRAY16_TYPE;
 
 			RtlCopyMemory (address->addr6_low, ni.Ipv6Address.sin6_addr.u.Byte, FWP_V6_ADDR_SIZE);
@@ -1311,7 +1318,7 @@ BOOLEAN _app_parsenetworkstring (
 		else
 		{
 			RtlCopyMemory (address->addr6.addr, ni.Ipv6Address.sin6_addr.u.Byte, FWP_V6_ADDR_SIZE);
-			address->addr6.prefixLength = min (prefix_length, 128);
+			address->addr6.prefixLength = (prefix_length == (BYTE)-1) ? 128 : prefix_length;
 		}
 
 		return TRUE;
@@ -1341,13 +1348,13 @@ BOOLEAN _app_preparserulestring (
 	};
 
 	R_STRINGREF range_start_part, range_end_part;
-	WCHAR rule_string[0x100];
 	ULONG_PTR length;
-	ULONG types;
 	BOOLEAN is_valid;
-	ULONG status;
 
 	length = _r_str_getlength2 (rule);
+
+	if (length >= 0x100)
+		return FALSE;
 
 	for (ULONG_PTR i = 0; i < length; i++)
 	{
@@ -1376,7 +1383,9 @@ BOOLEAN _app_preparserulestring (
 	if (address->is_range)
 	{
 		// there is incorrect range syntax
-		if (_r_obj_isstringempty2 (&range_start_part) || _r_obj_isstringempty2 (&range_end_part))
+		if (_r_obj_isstringempty2 (&range_start_part) || _r_obj_isstringempty2 (&range_end_part) ||
+			_r_str_getlength2 (&range_start_part) >= RTL_NUMBER_OF (address->range_start) ||
+			_r_str_getlength2 (&range_end_part) >= RTL_NUMBER_OF (address->range_end))
 			return FALSE;
 
 		_r_str_copystring (address->range_start, RTL_NUMBER_OF (address->range_start), &range_start_part);
@@ -1398,55 +1407,38 @@ BOOLEAN _app_preparserulestring (
 		}
 	}
 
-	if (address->type != DATA_UNKNOWN)
-		return TRUE;
-
-	types = NET_STRING_IP_ADDRESS | NET_STRING_IP_SERVICE | NET_STRING_IP_NETWORK | NET_STRING_IP_ADDRESS_NO_SCOPE | NET_STRING_IP_SERVICE_NO_SCOPE;
-
-	// check rule for ip address
-	if (address->is_range)
-	{
-		status = ParseNetworkString (address->range_start, types, NULL, NULL, NULL);
-
-		if (status != ERROR_SUCCESS)
-		{
-			_r_log (LOG_LEVEL_INFO, NULL, L"ParseNetworkString", address->range_start, status);
-
-			return FALSE;
-		}
-
-		status = ParseNetworkString (address->range_end, types, NULL, NULL, NULL);
-
-		if (status != ERROR_SUCCESS)
-		{
-			_r_log (LOG_LEVEL_INFO, NULL, L"ParseNetworkString", address->range_end, status);
-
-			return FALSE;
-		}
-
+	if (address->type == DATA_UNKNOWN)
 		address->type = DATA_TYPE_IP;
 
-		return TRUE;
-	}
-	else
+	return TRUE;
+}
+
+_Success_ (return)
+static BOOLEAN _app_parseport (
+	_In_ PCR_STRINGREF string,
+	_Out_ PUINT16 port
+)
+{
+	ULONG value = 0;
+	ULONG_PTR length = _r_str_getlength2 (string);
+
+	for (ULONG_PTR i = 0; i < length; i++)
 	{
-		_r_str_copystring (rule_string, RTL_NUMBER_OF (rule_string), rule);
+		if (!_r_str_isdigit (string->buffer[i]))
+			return FALSE;
 
-		status = ParseNetworkString (rule_string, types, NULL, NULL, NULL);
+		value = value * 10 + (string->buffer[i] - L'0');
 
-		if (status == ERROR_SUCCESS)
-		{
-			address->type = DATA_TYPE_IP;
-
-			return TRUE;
-		}
-		else
-		{
-			_r_log (LOG_LEVEL_INFO, NULL, L"ParseNetworkString", rule_string, status);
-		}
+		if (value > UINT16_MAX)
+			return FALSE;
 	}
 
-	return FALSE;
+	if (!value)
+		return FALSE;
+
+	*port = (UINT16)value;
+
+	return TRUE;
 }
 
 _Success_ (return)
@@ -1474,30 +1466,23 @@ BOOLEAN _app_parserulestring (
 			_r_obj_initializestringref (&sr, address->range_start);
 
 			address->range.valueLow.type = FWP_UINT16;
-			address->range.valueLow.uint16 = (UINT16)_r_str_toulong (&sr);
+
+			if (!_app_parseport (&sr, &address->range.valueLow.uint16))
+				return FALSE;
 
 			_r_obj_initializestringref (&sr, address->range_end);
 
 			address->range.valueHigh.type = FWP_UINT16;
-			address->range.valueHigh.uint16 = (UINT16)_r_str_toulong (&sr);
 
-			if (address->range.valueLow.uint16 < 1 || address->range.valueHigh.uint16 > 65535)
+			if (!_app_parseport (&sr, &address->range.valueHigh.uint16))
 				return FALSE;
 
-			if (address->range.valueLow.uint16 >= address->range.valueHigh.uint16)
-				return FALSE;
-
-			return TRUE;
+			return (address->range.valueLow.uint16 < address->range.valueHigh.uint16);
 		}
 		else
 		{
 			// ...port
-			address->port = (UINT16)_r_str_toulong (rule);
-
-			if (address->port < 1 || address->port > 65535)
-				return FALSE;
-
-			return TRUE;
+			return _app_parseport (rule, &address->port);
 		}
 	}
 	else if (address->type == DATA_TYPE_IP)
@@ -1620,9 +1605,12 @@ VOID NTAPI _app_timercallback (
 )
 {
 	PITEM_APP ptr_app = NULL;
+	PR_LIST apps;
 	PR_STRING string;
 	ULONG_PTR enum_key;
 	NTSTATUS status;
+
+	apps = _r_obj_createlist (0x10, &_r_obj_dereference);
 
 	while (TRUE)
 	{
@@ -1634,6 +1622,15 @@ VOID NTAPI _app_timercallback (
 		{
 			if (!ptr_app->hash || !_app_isappvalidbinary (ptr_app->real_path) || !_app_isappused (ptr_app))
 				continue;
+
+			_r_obj_addlistitem (apps, _r_obj_reference (ptr_app), NULL);
+		}
+
+		_r_queuedlock_releaseshared (&lock_apps);
+
+		for (ULONG_PTR i = 0; i < _r_obj_getlistsize (apps); i++)
+		{
+			ptr_app = (PITEM_APP)_r_obj_getlistitem (apps, i);
 
 			status = _r_crypt_getfilehash (&string, BCRYPT_SHA256_ALGORITHM, &ptr_app->real_path->sr, NULL);
 
@@ -1652,7 +1649,7 @@ VOID NTAPI _app_timercallback (
 			}
 		}
 
-		_r_queuedlock_releaseshared (&lock_apps);
+		_r_obj_clearlist (apps);
 
 		_r_sys_waitforsingleobject (NtCurrentThread (), _r_calc_minutes2milliseconds (10));
 	}
@@ -1780,15 +1777,12 @@ VOID NTAPI _app_queue_notifyinformation (
 	_In_ PVOID arglist
 )
 {
-	PR_STRING address_str, host_str = NULL, localized_string, signature_str = NULL;
+	NOTIFY_DETAILS details = {0};
 	PITEM_APP_INFO ptr_app_info;
 	PITEM_CONTEXT context;
 	PITEM_LOG ptr_log;
 	HANDLE hfile;
-	HICON hicon;
-	HDWP hdefer;
 	ULONG attempts = 6;
-	BOOLEAN is_iconset = FALSE;
 	NTSTATUS status;
 
 	context = (PITEM_CONTEXT)arglist;
@@ -1798,8 +1792,7 @@ VOID NTAPI _app_queue_notifyinformation (
 	// query notification host name
 	if (_r_config_getboolean (L"IsNetworkResolutionsEnabled", TRUE, NULL))
 	{
-		host_str = _app_resolveaddress_interlocked ((volatile PVOID_PTR)&ptr_log->remote_host_str, ptr_log->af, &ptr_log->remote_addr, TRUE);
-		host_str = _r_obj_reference (host_str);
+		details.host = _r_obj_reference (_app_resolveaddress_interlocked ((volatile PVOID_PTR)&ptr_log->remote_host_str, ptr_log->af, &ptr_log->remote_addr, TRUE));
 	}
 
 	// query signature
@@ -1825,86 +1818,31 @@ VOID NTAPI _app_queue_notifyinformation (
 		}
 	}
 
-	// query file icon
-	hicon = _app_icons_getsafeapp_hicon (ptr_log->app_hash);
-
-	if (_r_wnd_isvisible (context->hwnd, FALSE))
+	for (ULONG i = 0; i < attempts; i++)
 	{
-		if (ptr_log->app_hash == _app_notify_getapp_id (context->hwnd))
-		{
-			// set file icon
-			_app_notify_setapp_icon (context->hwnd, hicon);
+		if (_app_getappinfoparam2 (ptr_log->app_hash, 0, INFO_SIGNATURE_STRING, &details.signature, sizeof (PR_STRING)))
+			break;
 
-			is_iconset = TRUE;
-
-			// set signature information
-			localized_string = _r_obj_concatstrings (
-				2,
-				_r_locale_getstring (IDS_SIGNATURE),
-				L":"
-			);
-
-			do
-			{
-				if (!_app_getappinfoparam2 (ptr_log->app_hash, 0, INFO_SIGNATURE_STRING, &signature_str, sizeof (PR_STRING)))
-				{
-					_r_sys_sleep (250); // wait
-				}
-				else
-				{
-					break;
-				}
-			}
-			while (--attempts);
-
-			if (!signature_str)
-				_r_obj_movereference ((PVOID_PTR)&signature_str, _r_locale_getstring_ex (IDS_SIGN_UNSIGNED));
-
-			hdefer = BeginDeferWindowPos (2);
-
-			// set signature string
-			_r_ctrl_settablestring (context->hwnd, &hdefer, IDC_SIGNATURE_ID, &localized_string->sr, IDC_SIGNATURE_TEXT, &signature_str->sr);
-
-			// query address string
-			address_str = _app_formataddress (ptr_log->af, ptr_log->protocol, &ptr_log->remote_addr, 0, FMTADDR_USE_PROTOCOL);
-
-			// set address string
-			_r_obj_movereference ((PVOID_PTR)&localized_string, _r_obj_concatstrings (2, _r_locale_getstring (IDS_ADDRESS), L":"));
-
-			if (_r_obj_isstringempty (address_str))
-				_r_obj_movereference ((PVOID_PTR)&address_str, _r_locale_getstring_ex (IDS_STATUS_EMPTY));
-
-			_r_ctrl_settablestring (context->hwnd, &hdefer, IDC_ADDRESS_ID, &localized_string->sr, IDC_ADDRESS_TEXT, &address_str->sr);
-
-			// set host string
-			_r_obj_movereference ((PVOID_PTR)&localized_string, _r_obj_concatstrings (2, _r_locale_getstring (IDS_HOST), L":"));
-
-			if (_r_obj_isstringempty (host_str))
-				_r_obj_movereference ((PVOID_PTR)&host_str, _r_locale_getstring_ex (IDS_STATUS_EMPTY));
-
-			_r_ctrl_settablestring (context->hwnd, &hdefer, IDC_HOST_ID, &localized_string->sr, IDC_HOST_TEXT, &host_str->sr);
-
-			_r_obj_dereference (localized_string);
-
-			if (address_str)
-				_r_obj_dereference (address_str);
-
-			if (hdefer)
-				EndDeferWindowPos (hdefer);
-		}
+		_r_sys_sleep (250);
 	}
 
+	details.log = ptr_log;
+	details.address = _app_formataddress (ptr_log->af, ptr_log->protocol, &ptr_log->remote_addr, 0, FMTADDR_USE_PROTOCOL);
+	details.icon = _app_icons_getsafeapp_hicon (ptr_log->app_hash);
+
+	_r_wnd_sendmessage (context->hwnd, 0, WM_NOTIFY_DETAILS, 0, (LPARAM)&details);
+
+	SAFE_DELETE_ICON (details.icon);
+	if (details.address)
+		_r_obj_dereference (details.address);
+
+	if (details.signature)
+		_r_obj_dereference (details.signature);
+
+	if (details.host)
+		_r_obj_dereference (details.host);
+
 	_r_freelist_deleteitem (&context_free_list, context);
-
-	if (!is_iconset && hicon)
-		DestroyIcon (hicon);
-
-	if (signature_str)
-		_r_obj_dereference (signature_str);
-
-	if (host_str)
-		_r_obj_dereference (host_str);
-
 	_r_obj_dereference (ptr_log);
 }
 
@@ -1964,7 +1902,7 @@ BOOLEAN _app_wufixenabled ()
 	return _r_fs_isexists (&config.wusvc_path->sr);
 }
 
-VOID _app_wufixhelper (
+static BOOLEAN _app_wufixhelper (
 	_In_ SC_HANDLE hsvcmgr,
 	_In_ LPCWSTR service_name,
 	_In_ LPCWSTR k_value,
@@ -1976,7 +1914,7 @@ VOID _app_wufixhelper (
 	PR_STRING image_path;
 	SC_HANDLE hsvc;
 	HANDLE hkey;
-	BOOLEAN is_enabled = FALSE;
+	BOOLEAN is_enabled, is_success = FALSE;
 	NTSTATUS status;
 
 	_r_str_printf (reg_key, RTL_NUMBER_OF (reg_key), L"SYSTEM\\CurrentControlSet\\Services\\%s", service_name);
@@ -1985,44 +1923,69 @@ VOID _app_wufixhelper (
 
 	if (!NT_SUCCESS (status))
 	{
+		if (status == STATUS_OBJECT_NAME_NOT_FOUND || status == STATUS_OBJECT_PATH_NOT_FOUND)
+			return TRUE;
+
 		_r_log (LOG_LEVEL_INFO, NULL, L"_r_reg_openkey", reg_key, status);
-		return;
+
+		return FALSE;
 	}
 
 	// query service path
 	status = _r_reg_querystring (hkey, L"ImagePath", &image_path, NULL);
 
-	if (NT_SUCCESS (status))
+	if (!NT_SUCCESS (status))
 	{
-		if (_r_str_isstartswith2 (&image_path->sr, is_enable ? L"%systemroot%\\system32\\wusvc.exe" : L"%systemroot%\\system32\\svchost.exe", TRUE))
-			is_enabled = TRUE;
+		_r_log (LOG_LEVEL_INFO, NULL, L"_r_reg_querystring", reg_key, status);
 
-		_r_obj_dereference (image_path);
+		goto CleanupExit;
+	}
+
+	is_enabled = _r_str_isstartswith (&image_path->sr, &config.wusvc_path->sr, TRUE) ||
+		_r_str_isstartswith2 (&image_path->sr, L"%systemroot%\\system32\\wusvc.exe", TRUE);
+
+	_r_obj_dereference (image_path);
+
+	if (is_enable == is_enabled)
+	{
+		is_success = TRUE;
+
+		goto CleanupExit;
 	}
 
 	// set new image path
 	_r_str_printf (reg_value, RTL_NUMBER_OF (reg_value), L"%%systemroot%%\\system32%s -k %s -p", is_enable ? PATH_WUSVC : PATH_SVCHOST, k_value);
 
-	_r_reg_setvalue (hkey, L"ImagePath", REG_EXPAND_SZ, reg_value, (ULONG)(_r_str_getlength (reg_value) * sizeof (WCHAR) + sizeof (UNICODE_NULL)));
+	status = _r_reg_setvalue (hkey, L"ImagePath", REG_EXPAND_SZ, reg_value, (ULONG)(_r_str_getlength (reg_value) * sizeof (WCHAR) + sizeof (UNICODE_NULL)));
 
-	// restart service
-	if (is_enable != is_enabled)
+	if (!NT_SUCCESS (status))
 	{
-		hsvc = OpenServiceW (hsvcmgr, service_name, SERVICE_START | SERVICE_STOP | SERVICE_QUERY_STATUS);
+		_r_log (LOG_LEVEL_ERROR, NULL, L"_r_reg_setvalue", reg_key, status);
 
-		if (hsvc)
-		{
-			if (QueryServiceStatus (hsvc, &svc_status))
-			{
-				if (svc_status.dwCurrentState != SERVICE_STOPPED && svc_status.dwCurrentState != SERVICE_STOP_PENDING)
-					ControlService (hsvc, SERVICE_CONTROL_STOP, &svc_status);
-			}
-
-			CloseServiceHandle (hsvc);
-		}
+		goto CleanupExit;
 	}
 
+	// Let Windows restart a service that is still running with the old image path.
+	hsvc = OpenServiceW (hsvcmgr, service_name, SERVICE_STOP | SERVICE_QUERY_STATUS);
+
+	if (hsvc)
+	{
+		if (QueryServiceStatus (hsvc, &svc_status))
+		{
+			if (svc_status.dwCurrentState != SERVICE_STOPPED && svc_status.dwCurrentState != SERVICE_STOP_PENDING)
+				ControlService (hsvc, SERVICE_CONTROL_STOP, &svc_status);
+		}
+
+		CloseServiceHandle (hsvc);
+	}
+
+	is_success = TRUE;
+
+CleanupExit:
+
 	NtClose (hkey);
+
+	return is_success;
 }
 
 VOID _app_wufixenable (
@@ -2033,42 +1996,60 @@ VOID _app_wufixenable (
 	SC_HANDLE hsvcmgr;
 	PITEM_APP ptr_app;
 	PR_LIST rules;
+	BOOLEAN is_success;
 	NTSTATUS status;
 
-	hsvcmgr = OpenSCManagerW (NULL, NULL, SC_MANAGER_CONNECT | SERVICE_QUERY_STATUS | SERVICE_START | SERVICE_STOP);
+	hsvcmgr = OpenSCManagerW (NULL, NULL, SC_MANAGER_CONNECT);
 
 	if (!hsvcmgr)
 		return;
 
 	if (is_enable)
 	{
-		if (_r_fs_isexists (&config.wusvc_path->sr))
-			_r_fs_deletefile (&config.wusvc_path->sr, NULL);
+		if (!_r_fs_isexists (&config.wusvc_path->sr))
+		{
+			status = _r_fs_createhardlink (&config.svchost_path->sr, &config.wusvc_path->sr);
 
-		// TODO: windows cannot create symbolic link for another symlink, rewrite this
-		status = _r_fs_createhardlink (&config.svchost_path->sr, &config.wusvc_path->sr);
+			if (!NT_SUCCESS (status))
+				status = _r_fs_copyfile (&config.svchost_path->sr, &config.wusvc_path->sr, FALSE);
 
-		if (!NT_SUCCESS (status))
-			_r_fs_copyfile (&config.svchost_path->sr, &config.wusvc_path->sr, FALSE);
+			if (!NT_SUCCESS (status))
+			{
+				_r_log (LOG_LEVEL_ERROR, NULL, L"_r_fs_copyfile", config.wusvc_path->buffer, status);
+
+				goto CleanupExit;
+			}
+		}
 
 		ptr_app = _app_addapplication (hwnd, DATA_UNKNOWN, config.wusvc_path, NULL, NULL);
 
-		if (ptr_app)
-		{
-			_app_setappinfo (ptr_app, INFO_IS_ENABLED, LongToPtr (TRUE));
-			_app_setappinfo (ptr_app, INFO_IS_UNDELETABLE, LongToPtr (TRUE));
+		if (!ptr_app)
+			goto CleanupExit;
 
-			rules = _r_obj_createlist (0x02, NULL);
+		_app_setappinfo (ptr_app, INFO_IS_ENABLED, LongToPtr (TRUE));
+		_app_setappinfo (ptr_app, INFO_IS_UNDELETABLE, LongToPtr (TRUE));
 
-			_r_obj_addlistitem (rules, ptr_app, NULL);
+		rules = _r_obj_createlist (0x02, NULL);
 
-			_wfp_createappfilters (_wfp_getenginehandle (), rules, DBG_ARG, FALSE);
+		_r_obj_addlistitem (rules, ptr_app, NULL);
 
-			_r_obj_dereference (ptr_app);
-			_r_obj_dereference (rules);
-		}
+		is_success = _wfp_createappfilters (_wfp_getenginehandle (), rules, DBG_ARG, FALSE) && !ptr_app->is_haveerrors;
+
+		_r_obj_dereference (ptr_app);
+		_r_obj_dereference (rules);
+
+		if (!is_success)
+			goto CleanupExit;
 	}
-	else
+
+	is_success = _app_wufixhelper (hsvcmgr, L"wuauserv", L"netsvcs", is_enable);
+	is_success &= _app_wufixhelper (hsvcmgr, L"DoSvc", L"NetworkService", is_enable);
+	is_success &= _app_wufixhelper (hsvcmgr, L"UsoSvc", L"netsvcs", is_enable);
+
+	if (!is_success)
+		goto CleanupExit;
+
+	if (!is_enable)
 	{
 		if (_r_fs_isexists (&config.wusvc_path->sr))
 		{
@@ -2086,11 +2067,9 @@ VOID _app_wufixenable (
 		}
 	}
 
-	_app_wufixhelper (hsvcmgr, L"wuauserv", L"netsvcs", is_enable);
-	_app_wufixhelper (hsvcmgr, L"DoSvc", L"NetworkService", is_enable);
-	_app_wufixhelper (hsvcmgr, L"UsoSvc", L"netsvcs", is_enable);
-
 	_r_config_setboolean (L"IsWUFixEnabled", is_enable, NULL);
+
+CleanupExit:
 
 	CloseServiceHandle (hsvcmgr);
 }

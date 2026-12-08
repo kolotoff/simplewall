@@ -3,10 +3,11 @@
 
 #include "global.h"
 
-BOOLEAN _app_changefilters (
+static BOOLEAN _app_queuefilterchange (
 	_In_ HWND hwnd,
 	_In_ BOOLEAN is_install,
-	_In_ BOOLEAN is_forced
+	_In_ BOOLEAN is_forced,
+	_In_ BOOLEAN is_change_windows_firewall
 )
 {
 	PITEM_TAB_CONTEXT tab_context;
@@ -27,6 +28,8 @@ BOOLEAN _app_changefilters (
 
 		context->hwnd = hwnd;
 		context->is_install = is_install;
+		context->is_change_windows_firewall = is_change_windows_firewall;
+		_InterlockedIncrement (&wfp_pending);
 
 		_r_workqueue_queueitem (&wfp_queue, &_wfp_applythread, context);
 
@@ -40,9 +43,19 @@ BOOLEAN _app_changefilters (
 	return FALSE;
 }
 
+BOOLEAN _app_changefilters (
+	_In_ HWND hwnd,
+	_In_ BOOLEAN is_install,
+	_In_ BOOLEAN is_forced
+)
+{
+	return _app_queuefilterchange (hwnd, is_install, is_forced, FALSE);
+}
+
 BOOLEAN _app_installmessage (
 	_In_opt_ HWND hwnd,
-	_In_ BOOLEAN is_install
+	_In_ BOOLEAN is_install,
+	_Out_ PBOOLEAN is_change_windows_firewall
 )
 {
 	TASKDIALOGCONFIG tdc = {0};
@@ -51,6 +64,8 @@ BOOLEAN _app_installmessage (
 	INT command_id, radio_id;
 	BOOL is_flagchecked;
 	HRESULT status;
+
+	*is_change_windows_firewall = FALSE;
 
 	tdc.cbSize = sizeof (TASKDIALOGCONFIG);
 	tdc.dwFlags = TDF_ENABLE_HYPERLINKS | TDF_ALLOW_DIALOG_CANCELLATION | TDF_NO_SET_FOREGROUND;
@@ -113,19 +128,9 @@ BOOLEAN _app_installmessage (
 		if (command_id == IDYES)
 		{
 			if (is_install)
-			{
 				config.is_filterstemporary = (radio_id == IDNO);
 
-				if (is_flagchecked)
-					_wfp_firewallenable (FALSE);
-			}
-			else
-			{
-				config.is_filterstemporary = FALSE;
-
-				if (is_flagchecked)
-					_wfp_firewallenable (TRUE);
-			}
+			*is_change_windows_firewall = !!is_flagchecked;
 
 			return TRUE;
 		}
@@ -607,6 +612,8 @@ VOID _app_config_apply (
 		case IDM_PROFILETYPE_PLAIN:
 		case IDM_PROFILETYPE_COMPRESSED:
 		case IDM_PROFILETYPE_ENCRYPTED:
+		case IDM_CONNECTIONS_ENABLE:
+		case IDM_CONNECTIONS_SHOWAITCONNECTIONS:
 		case IDM_CONNECTIONS_MEASUREUDPTRAFFIC:
 		case IDC_USENETWORKRESOLUTION_CHK:
 		case IDM_USENETWORKRESOLUTION_CHK:
@@ -1029,7 +1036,7 @@ INT_PTR CALLBACK SettingsProc (
 				case TTN_GETDISPINFO:
 				{
 					LPNMTTDISPINFOW lpnmdi = (LPNMTTDISPINFOW)lparam;
-					WCHAR buffer[0x400] = {0};
+					static WCHAR buffer[0x400];
 					INT ctrl_id;
 
 					if ((lpnmdi->uFlags & TTF_IDISHWND) != TTF_IDISHWND)
@@ -1920,27 +1927,79 @@ VOID _app_initialize (
 	cache_information = _r_obj_createhashtablepointer (0x20);
 	cache_resolution = _r_obj_createhashtablepointer (0x20);
 
-	NtCreateEvent (&config.hnotify_evt, EVENT_ALL_ACCESS, NULL, NotificationEvent, TRUE);
-
 	if (hwnd)
 		_r_sys_createthread (NULL, NtCurrentProcess (), &_app_package_threadproc, hwnd, &environment, L"ServicesMonitor");
 }
 
-INT FirstDriveFromMask (
-	_In_ ULONG unitmask
+static VOID _app_addfiles (
+	_In_ HWND hwnd
 )
 {
-	INT i;
+	const COMDLG_FILTERSPEC filters[] = {{L"Executable files (*.exe)", L"*.exe"}, {L"All files (*.*)", L"*.*"}};
+	IFileOpenDialog *dialog;
+	IShellItemArray *items;
+	IShellItem *item;
+	FILEOPENDIALOGOPTIONS options;
+	PR_STRING path;
+	PITEM_APP ptr_app;
+	LPWSTR file_name;
+	DWORD count;
+	ULONG app_hash = 0;
+	HRESULT status;
 
-	for (i = 0; i < PR_DEVICE_COUNT; ++i)
+	status = CoCreateInstance (&CLSID_FileOpenDialog, NULL, CLSCTX_INPROC_SERVER, &IID_IFileOpenDialog, (PVOID_PTR)&dialog);
+	if (FAILED (status))
+		return;
+
+	status = IFileOpenDialog_GetOptions (dialog, &options);
+	if (SUCCEEDED (status))
+		status = IFileOpenDialog_SetOptions (dialog, options | FOS_ALLOWMULTISELECT | FOS_FORCEFILESYSTEM | FOS_DONTADDTORECENT | FOS_FORCESHOWHIDDEN);
+
+	if (SUCCEEDED (status))
+		status = IFileOpenDialog_SetFileTypes (dialog, RTL_NUMBER_OF (filters), filters);
+
+	if (SUCCEEDED (status))
+		status = IFileOpenDialog_Show (dialog, hwnd);
+
+	if (SUCCEEDED (status) && SUCCEEDED (IFileOpenDialog_GetResults (dialog, &items)))
 	{
-		if (unitmask & 0x1)
-			break;
+		if (SUCCEEDED (IShellItemArray_GetCount (items, &count)))
+		{
+			for (DWORD i = 0; i < count; i++)
+			{
+				if (FAILED (IShellItemArray_GetItemAt (items, i, &item)))
+					continue;
 
-		unitmask = unitmask >> 1;
+				if (SUCCEEDED (IShellItem_GetDisplayName (item, SIGDN_FILESYSPATH, &file_name)))
+				{
+					path = _r_obj_createstring (file_name);
+					CoTaskMemFree (file_name);
+
+					ptr_app = _app_addapplication (hwnd, DATA_UNKNOWN, path, NULL, NULL);
+					if (ptr_app)
+					{
+						app_hash = ptr_app->app_hash;
+						_r_obj_dereference (ptr_app);
+					}
+
+					_r_obj_dereference (path);
+				}
+
+				IShellItem_Release (item);
+			}
+		}
+
+		IShellItemArray_Release (items);
 	}
 
-	return i;
+	IFileOpenDialog_Release (dialog);
+
+	if (app_hash)
+	{
+		_app_listview_updateby_param (hwnd, app_hash, PR_SETITEM_UPDATE, TRUE);
+		_app_listview_showitemby_param (hwnd, app_hash, TRUE);
+		_app_profile_save (hwnd);
+	}
 }
 
 INT_PTR CALLBACK DlgProc (
@@ -2141,26 +2200,68 @@ INT_PTR CALLBACK DlgProc (
 
 		case WM_NOTIFICATION:
 		{
-			HWND hnotify;
+			BOOLEAN is_shown = FALSE;
 
-			if (_r_queuedlock_tryacquireexclusive (&lock_notify))
+			if (_r_config_getboolean (L"IsNotificationsEnabled", TRUE, NULL) && _r_queuedlock_tryacquireexclusive (&lock_notify))
 			{
-				hnotify = _app_notify_getwindow ((PITEM_LOG)_r_obj_reference ((PITEM_LOG)lparam));
-
+				is_shown = _app_notify_addobject ((PITEM_LOG)lparam);
 				_r_queuedlock_releaseexclusive (&lock_notify);
-
-				SetWindowLongPtrW (hwnd, DWLP_MSGRESULT, (LONG_PTR)hnotify);
-
-				return (INT_PTR)hnotify;
 			}
 
-			return 0;
+			SetWindowLongPtrW (hwnd, DWLP_MSGRESULT, is_shown);
+			return TRUE;
+		}
+
+		case WM_LOG_ENTRY:
+		{
+			if (_r_config_getboolean (L"IsLogUiEnabled", FALSE, NULL))
+				_app_logwrite_ui (hwnd, (PITEM_LOG)lparam);
+
+			return TRUE;
+		}
+
+		case WM_PACKAGE_CHANGED:
+		{
+			_app_package_refresh (hwnd, (ENUM_TYPE_DATA)wparam);
+			return TRUE;
+		}
+
+		case WM_NETWORK_UPDATE:
+		{
+			_app_network_printlistviewtable (_app_network_getcontext ());
+			return TRUE;
+		}
+
+		case WM_APP_TIMER_EXPIRED:
+		{
+			_app_timer_expire (hwnd, (ULONG)wparam, (PTP_TIMER)lparam);
+			return TRUE;
+		}
+
+		case WM_TIMER:
+		{
+			if (wparam != TIMER_WAIT_FOR_FILTERS)
+				break;
+
+			if (_InterlockedCompareExchange (&wfp_pending, 0, 0) == 0)
+			{
+				KillTimer (hwnd, TIMER_WAIT_FOR_FILTERS);
+				PostMessageW (hwnd, WM_CLOSE, 0, 0);
+			}
+
+			return TRUE;
 		}
 
 		case WM_CLOSE:
 		{
 			LPCWSTR cfg_name;
 			UINT locale_id;
+
+			if (_InterlockedCompareExchange (&wfp_pending, 0, 0) != 0)
+			{
+				SetTimer (hwnd, TIMER_WAIT_FOR_FILTERS, 100, NULL);
+				return TRUE;
+			}
 
 			if (_wfp_isfiltersinstalled ())
 			{
@@ -2193,11 +2294,7 @@ INT_PTR CALLBACK DlgProc (
 			_app_network_stop ();
 			_app_loginit (FALSE);
 
-			if (_r_queuedlock_islocked (&lock_apply))
-			{
-				_r_workqueue_waitforfinish (&wfp_queue);
-				_r_workqueue_destroy (&wfp_queue);
-			}
+			_r_workqueue_destroy (&wfp_queue);
 
 			_r_tray_destroy (hwnd, &GUID_TrayIcon);
 
@@ -2711,8 +2808,7 @@ INT_PTR CALLBACK DlgProc (
 					return TRUE;
 				}
 
-				case PBT_APMRESUMECRITICAL:
-				case PBT_APMRESUMESUSPEND:
+				case PBT_APMRESUMEAUTOMATIC:
 				{
 					if (config.is_neteventset)
 						_wfp_logsubscribe (hwnd, _wfp_getenginehandle ());
@@ -2744,8 +2840,14 @@ INT_PTR CALLBACK DlgProc (
 					{
 						lpdbv = (PDEV_BROADCAST_VOLUME)lparam;
 
-						if (_app_isapphavedrive (FirstDriveFromMask (lpdbv->dbcv_unitmask)))
-							_app_changefilters (hwnd, TRUE, FALSE);
+						for (INT i = 0; i < PR_DEVICE_COUNT; i++)
+						{
+							if ((lpdbv->dbcv_unitmask & (1UL << i)) && _app_isapphavedrive (i))
+							{
+								_app_changefilters (hwnd, TRUE, FALSE);
+								break;
+							}
+						}
 					}
 
 					break;
@@ -2799,7 +2901,7 @@ INT_PTR CALLBACK DlgProc (
 
 					return 0;
 				}
-				else if (ctrl_id >= IDX_RULES_SPECIAL && ctrl_id <= (IDX_RULES_SPECIAL + (INT)(INT_PTR)_r_obj_getlistsize (rules_list)))
+				else if (ctrl_id >= IDX_RULES_SPECIAL && ctrl_id <= IDX_RULES_SPECIAL_END)
 				{
 					_app_command_idtorules (hwnd, ctrl_id);
 
@@ -2956,13 +3058,12 @@ INT_PTR CALLBACK DlgProc (
 
 							if (SUCCEEDED (status))
 							{
-								_app_profile_save (hwnd); // required!
-
-								status = _r_fs_copyfile (&profile_info.profile_path->sr, &path->sr, FALSE);
-
-								// display message for export profile failure (issue #707)
-								if (!NT_SUCCESS (status))
-									_r_show_errormessage (hwnd, L"Could not create file copy!", path->buffer, status, ET_NATIVE);
+								if (NT_SUCCESS (_app_profile_save (hwnd)))
+								{
+									status = _r_fs_copyfile (&profile_info.profile_path->sr, &path->sr, FALSE);
+									if (!NT_SUCCESS (status))
+										_r_show_errormessage (hwnd, L"Could not create file copy!", path->buffer, status, ET_NATIVE);
+								}
 
 								_r_obj_dereference (path);
 							}
@@ -3306,60 +3407,21 @@ INT_PTR CALLBACK DlgProc (
 
 				case IDM_TRAY_START:
 				{
-					BOOLEAN is_filtersinstalled;
+					BOOLEAN is_install, is_change_windows_firewall;
 
-					if (_wfp_isfiltersapplying ())
+					if (_InterlockedCompareExchange (&wfp_pending, 0, 0) != 0 || _wfp_isfiltersapplying ())
 						break;
 
-					is_filtersinstalled = !_wfp_isfiltersinstalled ();
-
-					if (_app_installmessage (hwnd, is_filtersinstalled))
-						_app_changefilters (hwnd, is_filtersinstalled, TRUE);
+					is_install = !_wfp_isfiltersinstalled ();
+					if (_app_installmessage (hwnd, is_install, &is_change_windows_firewall))
+						_app_queuefilterchange (hwnd, is_install, TRUE, is_change_windows_firewall);
 
 					break;
 				}
 
 				case IDM_ADD_FILE:
 				{
-					COMDLG_FILTERSPEC filters[] = {{L"Executable files (*.exe)", L"*.exe"},{L"All files (*.*)", L"*.*"}};
-					R_FILE_DIALOG file_dialog;
-					PITEM_APP ptr_app;
-					PR_STRING path;
-					HRESULT status;
-
-					status = _r_filedialog_initialize (&file_dialog, PR_FILEDIALOG_OPENFILE | PR_FILEDIALOG_MULTISELECT);
-
-					if (SUCCEEDED (status))
-					{
-						_r_filedialog_setfilter (&file_dialog, filters, RTL_NUMBER_OF (filters));
-
-						status = _r_filedialog_show (hwnd, &file_dialog);
-
-						if (SUCCEEDED (status))
-						{
-							status = _r_filedialog_getpath (&file_dialog, &path);
-
-							if (SUCCEEDED (status))
-							{
-								ptr_app = _app_addapplication (hwnd, DATA_UNKNOWN, path, NULL, NULL);
-
-								if (ptr_app)
-								{
-									_app_listview_updateby_param (hwnd, ptr_app->app_hash, PR_SETITEM_UPDATE, TRUE);
-									_app_listview_showitemby_param (hwnd, ptr_app->app_hash, TRUE);
-
-									_app_profile_save (hwnd);
-
-									_r_obj_dereference (ptr_app);
-								}
-
-								_r_obj_dereference (path);
-							}
-						}
-
-						_r_filedialog_destroy (&file_dialog);
-					}
-
+					_app_addfiles (hwnd);
 					break;
 				}
 
@@ -3577,6 +3639,7 @@ BOOLEAN NTAPI _app_parseargs (
 )
 {
 	HANDLE hengine = _wfp_getenginehandle ();
+	BOOLEAN is_change_windows_firewall = FALSE;
 
 	_app_initialize (NULL);
 
@@ -3600,7 +3663,7 @@ BOOLEAN NTAPI _app_parseargs (
 
 		case CmdlineInstall:
 		{
-			if (_r_sys_getopt (_r_sys_getcommandline (), L"silent", NULL) || _app_installmessage (NULL, TRUE))
+			if (_r_sys_getopt (_r_sys_getcommandline (), L"silent", NULL) || _app_installmessage (NULL, TRUE, &is_change_windows_firewall))
 			{
 				if (_r_sys_getopt (_r_sys_getcommandline (), L"temp", NULL))
 					config.is_filterstemporary = TRUE;
@@ -3608,8 +3671,8 @@ BOOLEAN NTAPI _app_parseargs (
 				_app_profile_initialize ();
 				_app_profile_load (NULL, NULL);
 
-				if (_wfp_initialize (NULL, hengine))
-					_wfp_installfilters (hengine);
+				if (_wfp_enablefilters (NULL, hengine) && is_change_windows_firewall)
+					_wfp_firewallenable (FALSE);
 
 				_wfp_uninitialize (hengine, FALSE);
 			}
@@ -3621,10 +3684,10 @@ BOOLEAN NTAPI _app_parseargs (
 		{
 			// -uninstall -silent never be implemented, only with confirmation, or every dumbass can disable filters!
 			// https://github.com/henrypp/simplewall/issues/1698#issuecomment-4532518363
-			if (_wfp_isfiltersinstalled () && _app_installmessage (NULL, FALSE))
+			if (_wfp_isfiltersinstalled () && _app_installmessage (NULL, FALSE, &is_change_windows_firewall))
 			{
-				_wfp_destroyfilters (hengine);
-				_wfp_uninitialize (hengine, TRUE);
+				if (!is_change_windows_firewall || _wfp_firewallenable (TRUE))
+					_wfp_uninitialize (hengine, TRUE);
 			}
 
 			return TRUE;

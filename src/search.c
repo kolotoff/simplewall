@@ -278,47 +278,12 @@ VOID _app_search_getbuttonrect (
 	btn_rect->right -= ((context->cx_width + context->cx_border - 1) * (SC_BUTTON_COUNT - 1 - button->index));
 }
 
-BOOLEAN _app_search_isstringfound (
-	_In_opt_ PR_STRINGREF string,
-	_In_ PR_STRINGREF search_string,
-	_Inout_ PITEM_LISTVIEW_CONTEXT context,
-	_Inout_ PBOOLEAN is_changed
+static BOOLEAN _app_search_isstringfound (
+	_In_opt_ PR_STRING string,
+	_In_ PR_STRINGREF search_string
 )
 {
-	if (_r_obj_isstringempty (string))
-	{
-		if (context->is_hidden)
-		{
-			context->is_hidden = FALSE;
-
-			*is_changed = TRUE;
-		}
-
-		return FALSE;
-	}
-
-	if (_r_str_findstring (string, search_string, TRUE) != SIZE_MAX)
-	{
-		if (context->is_hidden)
-		{
-			context->is_hidden = FALSE;
-
-			*is_changed = TRUE;
-		}
-
-		return TRUE;
-	}
-	else
-	{
-		if (!context->is_hidden)
-		{
-			context->is_hidden = TRUE;
-
-			*is_changed = TRUE;
-		}
-	}
-
-	return FALSE;
+	return !_r_obj_isstringempty (string) && _r_str_findstring (&string->sr, search_string, TRUE) != SIZE_MAX;
 }
 
 BOOLEAN _app_search_applyfiltercallback (
@@ -366,17 +331,11 @@ BOOLEAN _app_search_applyfilteritem (
 	PITEM_APP ptr_app = NULL;
 	PITEM_LOG ptr_log = NULL;
 	PR_STRING string;
-	BOOLEAN is_changed = FALSE;
+	BOOLEAN is_changed, is_hidden;
 
-	// reset hidden state
-	if (context->is_hidden)
-	{
-		context->is_hidden = FALSE;
+	is_hidden = !_r_obj_isstringempty (search_string);
 
-		is_changed = TRUE;
-	}
-
-	if (_r_obj_isstringempty (search_string))
+	if (!is_hidden)
 		goto CleanupExit;
 
 	switch (listview_id)
@@ -391,13 +350,14 @@ BOOLEAN _app_search_applyfilteritem (
 			if (!ptr_app)
 				goto CleanupExit;
 
-			// path
-			if (ptr_app->real_path && _app_search_isstringfound (&ptr_app->real_path->sr, &search_string->sr, context, &is_changed))
-				goto CleanupExit;
+			if (_app_search_isstringfound (ptr_app->display_name, &search_string->sr) ||
+				_app_search_isstringfound (ptr_app->original_path, &search_string->sr) ||
+				_app_search_isstringfound (ptr_app->real_path, &search_string->sr))
+				goto MatchFound;
 
 			// comment
-			if (!_r_obj_isstringempty (ptr_app->comment) && _app_search_isstringfound (&ptr_app->comment->sr, &search_string->sr, context, &is_changed))
-				goto CleanupExit;
+			if (_app_search_isstringfound (ptr_app->comment, &search_string->sr))
+				goto MatchFound;
 
 			break;
 		}
@@ -412,21 +372,21 @@ BOOLEAN _app_search_applyfilteritem (
 			if (!ptr_rule)
 				goto CleanupExit;
 
-			if (ptr_rule->name && _app_search_isstringfound (&ptr_rule->name->sr, &search_string->sr, context, &is_changed))
-				goto CleanupExit;
+			if (_app_search_isstringfound (ptr_rule->name, &search_string->sr))
+				goto MatchFound;
 
-			if (ptr_rule->rule_remote && _app_search_isstringfound (&ptr_rule->rule_remote->sr, &search_string->sr, context, &is_changed))
-				goto CleanupExit;
+			if (_app_search_isstringfound (ptr_rule->rule_remote, &search_string->sr))
+				goto MatchFound;
 
-			if (ptr_rule->rule_local && _app_search_isstringfound (&ptr_rule->rule_local->sr, &search_string->sr, context, &is_changed))
-				goto CleanupExit;
+			if (_app_search_isstringfound (ptr_rule->rule_local, &search_string->sr))
+				goto MatchFound;
 
-			if (ptr_rule->protocol_str && _app_search_isstringfound (&ptr_rule->protocol_str->sr, &search_string->sr, context, &is_changed))
-				goto CleanupExit;
+			if (_app_search_isstringfound (ptr_rule->protocol_str, &search_string->sr))
+				goto MatchFound;
 
 			// comment
-			if (!_r_obj_isstringempty (ptr_rule->comment) && _app_search_isstringfound (&ptr_rule->comment->sr, &search_string->sr, context, &is_changed))
-				goto CleanupExit;
+			if (_app_search_isstringfound (ptr_rule->comment, &search_string->sr))
+				goto MatchFound;
 
 			break;
 		}
@@ -439,48 +399,36 @@ BOOLEAN _app_search_applyfilteritem (
 				goto CleanupExit;
 
 			// path
-			if (ptr_network->path && _app_search_isstringfound (&ptr_network->path->sr, &search_string->sr, context, &is_changed))
-				goto CleanupExit;
+			if (_app_search_isstringfound (ptr_network->path, &search_string->sr))
+				goto MatchFound;
 
 			// local address
 			string = (PR_STRING)_InterlockedCompareExchangePointer ((volatile PVOID_PTR)&ptr_network->local_addr_str, NULL, NULL);
 
-			if (string)
-			{
-				if (_app_search_isstringfound (&string->sr, &search_string->sr, context, &is_changed))
-					goto CleanupExit;
-			}
+			if (_app_search_isstringfound (string, &search_string->sr))
+				goto MatchFound;
 
 			// local host
 			string = (PR_STRING)_InterlockedCompareExchangePointer ((volatile PVOID_PTR)&ptr_network->local_host_str, NULL, NULL);
 
-			if (string)
-			{
-				if (_app_search_isstringfound (&string->sr, &search_string->sr, context, &is_changed))
-					goto CleanupExit;
-			}
+			if (_app_search_isstringfound (string, &search_string->sr))
+				goto MatchFound;
 
 			// remote address
 			string = (PR_STRING)_InterlockedCompareExchangePointer ((volatile PVOID_PTR)&ptr_network->remote_addr_str, NULL, NULL);
 
-			if (string)
-			{
-				if (_app_search_isstringfound (&string->sr, &search_string->sr, context, &is_changed))
-					goto CleanupExit;
-			}
+			if (_app_search_isstringfound (string, &search_string->sr))
+				goto MatchFound;
 
 			// remote host
 			string = (PR_STRING)_InterlockedCompareExchangePointer ((volatile PVOID_PTR)&ptr_network->remote_host_str, NULL, NULL);
 
-			if (string)
-			{
-				if (_app_search_isstringfound (&string->sr, &search_string->sr, context, &is_changed))
-					goto CleanupExit;
-			}
+			if (_app_search_isstringfound (string, &search_string->sr))
+				goto MatchFound;
 
 			// protocol
-			if (ptr_network->protocol_str && _app_search_isstringfound (&ptr_network->protocol_str->sr, &search_string->sr, context, &is_changed))
-				goto CleanupExit;
+			if (_app_search_isstringfound (ptr_network->protocol_str, &search_string->sr))
+				goto MatchFound;
 
 			break;
 		}
@@ -493,69 +441,68 @@ BOOLEAN _app_search_applyfilteritem (
 				goto CleanupExit;
 
 			// path
-			if (ptr_log->path && _app_search_isstringfound (&ptr_log->path->sr, &search_string->sr, context, &is_changed))
-				goto CleanupExit;
+			if (_app_search_isstringfound (ptr_log->path, &search_string->sr))
+				goto MatchFound;
 
 			// filter name
-			if (ptr_log->filter_name && _app_search_isstringfound (&ptr_log->filter_name->sr, &search_string->sr, context, &is_changed))
-				goto CleanupExit;
+			if (_app_search_isstringfound (ptr_log->filter_name, &search_string->sr))
+				goto MatchFound;
 
 			// layer name
-			if (ptr_log->layer_name && _app_search_isstringfound (&ptr_log->layer_name->sr, &search_string->sr, context, &is_changed))
-				goto CleanupExit;
+			if (_app_search_isstringfound (ptr_log->layer_name, &search_string->sr))
+				goto MatchFound;
 
 			// user name
-			if (ptr_log->username && _app_search_isstringfound (&ptr_log->username->sr, &search_string->sr, context, &is_changed))
-				goto CleanupExit;
+			if (_app_search_isstringfound (ptr_log->username, &search_string->sr))
+				goto MatchFound;
 
 			// local address
 			string = (PR_STRING)_InterlockedCompareExchangePointer ((volatile PVOID_PTR)&ptr_log->local_addr_str, NULL, NULL);
 
-			if (string)
-			{
-				if (_app_search_isstringfound (&string->sr, &search_string->sr, context, &is_changed))
-					goto CleanupExit;
-			}
+			if (_app_search_isstringfound (string, &search_string->sr))
+				goto MatchFound;
 
 			// local host
 			string = (PR_STRING)_InterlockedCompareExchangePointer ((volatile PVOID_PTR)&ptr_log->local_host_str, NULL, NULL);
 
-			if (string)
-			{
-				if (_app_search_isstringfound (&string->sr, &search_string->sr, context, &is_changed))
-					goto CleanupExit;
-			}
+			if (_app_search_isstringfound (string, &search_string->sr))
+				goto MatchFound;
 
 			// remote address
 			string = (PR_STRING)_InterlockedCompareExchangePointer ((volatile PVOID_PTR)&ptr_log->remote_addr_str, NULL, NULL);
 
-			if (string)
-			{
-				if (_app_search_isstringfound (&string->sr, &search_string->sr, context, &is_changed))
-					goto CleanupExit;
-			}
+			if (_app_search_isstringfound (string, &search_string->sr))
+				goto MatchFound;
 
 			// remote host
 			string = (PR_STRING)_InterlockedCompareExchangePointer ((volatile PVOID_PTR)&ptr_log->remote_host_str, NULL, NULL);
 
-			if (string)
-			{
-				if (_app_search_isstringfound (&string->sr, &search_string->sr, context, &is_changed))
-					goto CleanupExit;
-			}
+			if (_app_search_isstringfound (string, &search_string->sr))
+				goto MatchFound;
 
 			// protocol
-			if (ptr_log->protocol_str && _app_search_isstringfound (&ptr_log->protocol_str->sr, &search_string->sr, context, &is_changed))
-				goto CleanupExit;
+			if (_app_search_isstringfound (ptr_log->protocol_str, &search_string->sr))
+				goto MatchFound;
 
 			break;
 		}
 	}
 
+	goto CleanupExit;
+
+MatchFound:
+
+	is_hidden = FALSE;
+
 CleanupExit:
 
+	is_changed = context->is_hidden != is_hidden;
+
 	if (is_changed)
+	{
+		context->is_hidden = is_hidden;
 		_r_listview_setitem (hwnd, listview_id, item_id, 0, NULL, I_IMAGECALLBACK, I_GROUPIDCALLBACK, I_DEFAULT);
+	}
 
 	if (ptr_network)
 		_r_obj_dereference (ptr_network);
@@ -853,6 +800,9 @@ LRESULT CALLBACK _app_search_subclass_proc (
 
 			_app_search_destroybufferedcontext (context);
 
+			if (context->himglist)
+				_r_imagelist_destroy (context->himglist);
+
 			_r_mem_free (context);
 
 			break;
@@ -974,7 +924,7 @@ LRESULT CALLBACK _app_search_subclass_proc (
 
 			_app_search_getbuttonrect (context, &context->search_button, &wnd_rect, &btn_rect);
 
-			if (PtInRect (&btn_rect, point))
+			if (context->search_button.is_pushed && PtInRect (&btn_rect, point))
 			{
 				SetFocus (hwnd);
 
@@ -1076,7 +1026,7 @@ LRESULT CALLBACK _app_search_subclass_proc (
 		case WM_NCMOUSEMOVE:
 		{
 			TRACKMOUSEEVENT tme = {0};
-			RECT wnd_rect;
+			RECT btn_rect, wnd_rect;
 			POINT point = {0};
 			ULONG position;
 			BOOLEAN is_oldcasehot, is_oldregexhot, is_oldsearchhot, is_washot;
@@ -1097,6 +1047,9 @@ LRESULT CALLBACK _app_search_subclass_proc (
 			is_oldcasehot = !!context->case_button.is_hot;
 
 			context->is_hot = PtInRect (&wnd_rect, point);
+
+			_app_search_getbuttonrect (context, &context->search_button, &wnd_rect, &btn_rect);
+			context->search_button.is_hot = PtInRect (&btn_rect, point);
 
 			// get the position of the inserted button
 			//_app_search_getbuttonrect (context, &context->regex_button, &wnd_rect, &btn_rect);
@@ -1172,6 +1125,26 @@ LRESULT CALLBACK _app_search_subclass_proc (
 			{
 				if (GetWindowTextLengthW (hwnd) != 0 || context->hprev)
 					return DLGC_WANTMESSAGE;
+			}
+
+			break;
+		}
+
+		case WM_KEYDOWN:
+		{
+			if (wparam != VK_ESCAPE)
+				break;
+
+			if (GetWindowTextLengthW (hwnd))
+			{
+				_r_ctrl_setstring (hwnd, 0, L"");
+				return 0;
+			}
+
+			if (context->hprev)
+			{
+				_app_search_restorefocus (context);
+				return 0;
 			}
 
 			break;

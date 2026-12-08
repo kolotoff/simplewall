@@ -23,7 +23,6 @@ HWND _app_notify_getwindow (
 
 	_r_wnd_createwindow (_r_sys_getimagebase (), MAKEINTRESOURCE (IDD_NOTIFICATION), NULL, &NotificationProc, ptr_log);
 
-	_r_sys_waitforsingleobject (config.hnotify_evt, 2000);
 
 	return (HWND)_InterlockedCompareExchangePointer ((volatile PVOID_PTR)&config.hnotification, NULL, NULL);
 }
@@ -119,33 +118,37 @@ BOOLEAN _app_notify_command (
 }
 
 BOOLEAN _app_notify_addobject (
-	_In_ HWND hwnd,
-	_In_ PITEM_LOG ptr_log,
-	_Inout_ PITEM_APP ptr_app
+	_In_ PITEM_LOG ptr_log
 )
 {
+	PITEM_APP ptr_app;
 	LONG64 current_time, notification_timeout;
+	BOOLEAN is_shown;
+
+	ptr_app = _app_getappitem (ptr_log->app_hash);
+	if (!ptr_app)
+		return FALSE;
 
 	notification_timeout = _r_config_getlong64 (L"NotificationsTimeout", NOTIFY_TIMEOUT_DEFAULT, NULL);
 	current_time = _r_unixtime_now ();
-
-	// check for last display time
-	if (notification_timeout > 0 && ((current_time - ptr_app->last_notify) <= notification_timeout))
-		return FALSE;
-
-	ptr_app->last_notify = current_time;
-
-	_r_obj_swapreference ((PVOID_PTR)&ptr_app->notification, ptr_log);
-
-	if (_r_wnd_sendmessage (hwnd, 0, WM_NOTIFICATION, 0, (LPARAM)ptr_app->notification))
+	if (ptr_app->is_silent || (notification_timeout > 0 && current_time - ptr_app->last_notify <= notification_timeout))
 	{
-		if (_r_config_getboolean (L"IsNotificationsSound", TRUE, NULL) && (!_r_config_getboolean (L"IsNotificationsFullscreenSilentMode", TRUE, NULL) || !_r_wnd_isfullscreenmode ()))
-			_app_notify_playsound ();
-
-		return TRUE;
+		_r_obj_dereference (ptr_app);
+		return FALSE;
 	}
 
-	return FALSE;
+	ptr_app->last_notify = current_time;
+	_r_obj_swapreference ((PVOID_PTR)&ptr_app->notification, ptr_log);
+	is_shown = _app_notify_getwindow (ptr_log) != NULL;
+	_r_obj_dereference (ptr_app);
+
+	if (is_shown && _r_config_getboolean (L"IsNotificationsSound", TRUE, NULL) &&
+		(!_r_config_getboolean (L"IsNotificationsFullscreenSilentMode", TRUE, NULL) || !_r_wnd_isfullscreenmode ()))
+	{
+		_app_notify_playsound ();
+	}
+
+	return is_shown;
 }
 
 VOID _app_notify_freeobject (
@@ -393,6 +396,7 @@ VOID _app_notify_show (
 	if (string)
 		_r_obj_dereference (string);
 
+	_r_obj_dereference (localized_string);
 	_r_obj_dereference (ptr_app);
 	_r_obj_dereference (loading);
 	_r_obj_dereference (empty);
@@ -456,80 +460,68 @@ BOOLEAN _app_notify_killprocess (
 	PSYSTEM_PROCESS_INFORMATION process, spi;
 	PNOTIFY_CONTEXT context;
 	PITEM_APP ptr_app;
-	PR_STRING file_name, path;
+	PR_STRING file_name, real_path;
+	WCHAR path[32768];
 	HANDLE hprocess;
 	NTSTATUS status;
+	BOOLEAN is_terminated = FALSE;
 
 	context = _app_notify_getcontext (hwnd);
-
 	if (!context)
 		return FALSE;
 
 	ptr_app = _app_getappitem (context->app_hash);
-
 	if (!ptr_app)
 		return FALSE;
 
-	status = _r_sys_enumprocesses (&spi);
+	real_path = (PR_STRING)_r_obj_referencesafe (ptr_app->real_path);
+	_r_obj_dereference (ptr_app);
+	if (!real_path)
+		return FALSE;
 
+	status = _r_sys_enumprocesses (&spi);
 	if (!NT_SUCCESS (status))
 	{
 		_r_show_errormessage (hwnd, L"Could not enumerate processes!", NULL, status, ET_NATIVE);
-
 		_r_log (LOG_LEVEL_ERROR, NULL, L"_r_sys_enumprocesses", NULL, status);
-
+		_r_obj_dereference (real_path);
 		return FALSE;
 	}
 
-	file_name = _r_path_getbasenamestring (&ptr_app->real_path->sr);
-
+	file_name = _r_path_getbasenamestring (&real_path->sr);
 	process = PR_FIRST_PROCESS (spi);
 
 	do
 	{
-		if (!process->ImageName.Buffer || process->ImageName.Length == 0)
+		R_STRINGREF process_name;
+		DWORD path_length = RTL_NUMBER_OF (path);
+
+		process_name.buffer = process->ImageName.Buffer;
+		process_name.length = process->ImageName.Length;
+		if (!process_name.buffer || !_r_str_isequal (&file_name->sr, &process_name, TRUE))
 			continue;
 
-		if (_r_str_isequal2 (&file_name->sr, process->ImageName.Buffer, TRUE))
+		status = _r_sys_openprocess (&hprocess, HandleToULong (process->UniqueProcessId), PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE);
+		if (!NT_SUCCESS (status))
+			continue;
+
+		if (QueryFullProcessImageNameW (hprocess, 0, path, &path_length) && _r_str_isequal2 (&real_path->sr, path, TRUE))
 		{
-			status = _r_sys_getprocessimagepathbyid (&path, HandleToULong (process->UniqueProcessId), TRUE);
-
+			status = NtTerminateProcess (hprocess, STATUS_SUCCESS);
 			if (NT_SUCCESS (status))
-			{
-				if (_r_str_isequal (&path->sr, &ptr_app->real_path->sr, TRUE))
-				{
-					status = _r_sys_openprocess (&hprocess, HandleToULong (process->UniqueProcessId), PROCESS_TERMINATE);
-
-					if (NT_SUCCESS (status))
-					{
-						status = NtTerminateProcess (hprocess, STATUS_SUCCESS);
-
-						if (!NT_SUCCESS (status))
-							_r_show_errormessage (hwnd, L"Cannot terminate process!", file_name->buffer, status, ET_NATIVE);
-
-						NtClose (hprocess);
-					}
-					else
-					{
-						_r_show_errormessage (hwnd, L"Cannot open process for termination!", file_name->buffer, status, ET_NATIVE);
-					}
-				}
-
-				_r_obj_dereference (path);
-			}
+				is_terminated = TRUE;
 			else
-			{
-				_r_show_errormessage (hwnd, L"Cannot get process path!", file_name->buffer, status, ET_NATIVE);
-			}
+				_r_show_errormessage (hwnd, L"Cannot terminate process!", file_name->buffer, status, ET_NATIVE);
 		}
+
+		NtClose (hprocess);
 	}
 	while ((process = PR_NEXT_PROCESS (process)));
 
 	_r_obj_dereference (file_name);
-
+	_r_obj_dereference (real_path);
 	_r_mem_free (spi);
-
-	return NT_SUCCESS (status);
+	return is_terminated;
 }
 
 VOID _app_notify_refresh (
@@ -752,7 +744,7 @@ VOID _app_notify_destroy (
 {
 	PNOTIFY_CONTEXT context;
 
-	_InterlockedCompareExchangePointer ((volatile PVOID_PTR)&config.hnotification, NULL, config.hnotification);
+	_InterlockedCompareExchangePointer ((volatile PVOID_PTR)&config.hnotification, NULL, hwnd);
 
 	context = _app_notify_getcontext (hwnd);
 
@@ -768,6 +760,7 @@ VOID _app_notify_destroy (
 	SAFE_DELETE_ICON (context->hico_allow);
 	SAFE_DELETE_ICON (context->hico_block);
 	SAFE_DELETE_ICON (context->hico_cross);
+	SAFE_DELETE_ICON (context->hico_next);
 	SAFE_DELETE_ICON (context->hico_rules);
 	SAFE_DELETE_ICON (context->hicon);
 
@@ -807,6 +800,48 @@ VOID _app_notify_drawgradient (
 	}
 
 	GradientFill (hdc, trivertx, RTL_NUMBER_OF (trivertx), &gradient_rect, 1, GRADIENT_FILL_RECT_H);
+}
+
+static VOID _app_notify_setdetails (
+	_In_ HWND hwnd,
+	_Inout_ PNOTIFY_DETAILS details
+)
+{
+	const INT labels[] = {IDS_SIGNATURE, IDS_ADDRESS, IDS_HOST};
+	const INT controls[] = {IDC_SIGNATURE_ID, IDC_ADDRESS_ID, IDC_HOST_ID};
+	const INT values[] = {IDC_SIGNATURE_TEXT, IDC_ADDRESS_TEXT, IDC_HOST_TEXT};
+	PR_STRING data[] = {details->signature, details->address, details->host};
+	PITEM_LOG displayed_log;
+	PR_STRING label;
+	R_STRINGREF value;
+	HDWP hdefer;
+	BOOLEAN is_current;
+
+	if (!_r_wnd_isvisible (hwnd, FALSE))
+		return;
+
+	displayed_log = _app_notify_getobject (_app_notify_getapp_id (hwnd));
+	if (!displayed_log)
+		return;
+
+	is_current = displayed_log == details->log;
+	_r_obj_dereference (displayed_log);
+	if (!is_current)
+		return;
+
+	_app_notify_setapp_icon (hwnd, details->icon);
+	details->icon = NULL;
+
+	hdefer = BeginDeferWindowPos (RTL_NUMBER_OF (controls));
+	for (ULONG i = 0; i < RTL_NUMBER_OF (controls); i++)
+	{
+		label = _r_obj_concatstrings (2, _r_locale_getstring (labels[i]), L":");
+		_r_obj_initializestringref (&value, _r_obj_getstringordefault (data[i], _r_locale_getstring (i ? IDS_STATUS_EMPTY : IDS_SIGN_UNSIGNED)));
+		_r_ctrl_settablestring (hwnd, &hdefer, controls[i], &label->sr, values[i], &value);
+		_r_obj_dereference (label);
+	}
+	if (hdefer)
+		EndDeferWindowPos (hdefer);
 }
 
 INT_PTR CALLBACK NotificationProc (
@@ -857,10 +892,6 @@ INT_PTR CALLBACK NotificationProc (
 
 			_app_notify_show (hwnd, ptr_log);
 
-			NtSetEvent (config.hnotify_evt, NULL);
-
-			_r_obj_dereference (ptr_log);
-
 			_r_theme_initialize (hwnd);
 
 			break;
@@ -882,6 +913,12 @@ INT_PTR CALLBACK NotificationProc (
 		{
 			_app_notify_destroy (hwnd);
 			break;
+		}
+
+		case WM_NOTIFY_DETAILS:
+		{
+			_app_notify_setdetails (hwnd, (PNOTIFY_DETAILS)lparam);
+			return TRUE;
 		}
 
 		case WM_TIMER:
@@ -1057,12 +1094,11 @@ INT_PTR CALLBACK NotificationProc (
 					if (nmlp->idFrom != IDC_ALLOW_BTN && nmlp->idFrom != IDC_BLOCK_BTN && nmlp->idFrom != IDC_RULES_BTN)
 						break;
 
-					ptr_log = _app_notify_getobject (context->app_hash);
-
 					hsubmenu = CreatePopupMenu ();
-
 					if (!hsubmenu)
 						break;
+
+					ptr_log = _app_notify_getobject (context->app_hash);
 
 					if (nmlp->idFrom == IDC_RULES_BTN)
 					{
@@ -1089,10 +1125,21 @@ INT_PTR CALLBACK NotificationProc (
 						_r_wnd_adjustrectangletoworkingarea (nmlp->hwndFrom, &rectangle);
 						_r_wnd_rectangletorect (&rect, &rectangle);
 
-						_r_menu_popup (hsubmenu, hwnd, (PPOINT)&rect, 0);
+						UINT command_id = TrackPopupMenuEx (hsubmenu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, rect.left, rect.top, hwnd, NULL);
+						if (command_id && IsWindow (hwnd))
+						{
+							PITEM_LOG current_log = _app_notify_getobject (_app_notify_getapp_id (hwnd));
+							if (ptr_log && current_log == ptr_log)
+								_r_wnd_sendmessage (hwnd, 0, WM_COMMAND, command_id, 0);
+
+							if (current_log)
+								_r_obj_dereference (current_log);
+						}
 					}
 
 					DestroyMenu (hsubmenu);
+					if (ptr_log)
+						_r_obj_dereference (ptr_log);
 
 					break;
 				}
@@ -1100,7 +1147,7 @@ INT_PTR CALLBACK NotificationProc (
 				case TTN_GETDISPINFO:
 				{
 					LPNMTTDISPINFOW lpnmdi = (LPNMTTDISPINFOW)lparam;
-					WCHAR buffer[0x200] = {0};
+					static WCHAR buffer[0x200];
 					PR_STRING string;
 					HWND hmain;
 					ULONG app_hash;
@@ -1109,6 +1156,7 @@ INT_PTR CALLBACK NotificationProc (
 					if ((lpnmdi->uFlags & TTF_IDISHWND) == 0)
 						break;
 
+					buffer[0] = UNICODE_NULL;
 					ctrl_id = GetDlgCtrlID ((HWND)lpnmdi->hdr.idFrom);
 
 					if (ctrl_id == IDC_FILE_TEXT)
@@ -1178,112 +1226,91 @@ INT_PTR CALLBACK NotificationProc (
 		{
 			INT ctrl_id = LOWORD (wparam);
 
-			if (ctrl_id >= IDX_RULES_SPECIAL && ctrl_id <= IDX_RULES_SPECIAL + (INT)(INT_PTR)_r_obj_getlistsize (rules_list) + 1)
+			if (ctrl_id == IDM_NOTIFY_ALLOW_REMOTE || (ctrl_id >= IDX_RULES_SPECIAL && ctrl_id <= IDX_RULES_SPECIAL_END))
 			{
-				PITEM_RULE ptr_rule;
+				PITEM_RULE ptr_rule = NULL;
 				PITEM_APP ptr_app;
 				PITEM_LOG ptr_log;
 				PR_STRING rule;
 				PR_LIST rules;
+				ITEM_ADDRESS address;
 				HWND hmain;
-				ULONG_PTR rule_idx;
+				ULONG_PTR rule_idx = 0;
 				ULONG app_hash;
-				BOOLEAN is_remove;
 
 				app_hash = _app_notify_getapp_id (hwnd);
 				ptr_app = _app_getappitem (app_hash);
-
 				if (!ptr_app)
 					return FALSE;
 
-				rule_idx = (ULONG_PTR)(ctrl_id - IDX_RULES_SPECIAL);
-				ptr_rule = _app_getrulebyid (rule_idx);
-
 				hmain = _r_app_gethwnd ();
-
-				if (!ptr_rule)
+				if (ctrl_id == IDM_NOTIFY_ALLOW_REMOTE)
 				{
 					ptr_log = _app_notify_getobject (app_hash);
-
 					if (ptr_log)
 					{
 						rule = _app_formataddress (ptr_log->af, 0, &ptr_log->remote_addr, ptr_log->remote_port, FMTADDR_AS_RULE);
-
-						ptr_rule = _app_addrule (NULL, NULL, NULL, FWP_DIRECTION_OUTBOUND, FWP_ACTION_PERMIT, ptr_log->protocol, ptr_log->af);
-
-						_r_obj_movereference ((PVOID_PTR)&ptr_rule->name, _r_obj_createstring2 (&rule->sr));
-						_r_obj_movereference ((PVOID_PTR)&ptr_rule->rule_remote, _r_obj_createstring2 (&rule->sr));
-
-						_app_ruleenable (ptr_rule, TRUE, FALSE);
-
-						_r_obj_addhashtableitem (ptr_rule->apps, app_hash, NULL);
-
-						_r_queuedlock_acquireexclusive (&lock_rules);
-						_r_obj_addlistitem (rules_list, ptr_rule, &rule_idx);
-						_r_queuedlock_releaseexclusive (&lock_rules);
-
-						if (hmain)
+						if (rule && _app_parserulestring (&rule->sr, &address) &&
+							(address.format == NET_ADDRESS_IPV4 || address.format == NET_ADDRESS_IPV6) &&
+							(ptr_log->direction == FWP_DIRECTION_INBOUND || ptr_log->direction == FWP_DIRECTION_OUTBOUND))
 						{
-							_app_listview_addruleitem (hmain, ptr_rule, rule_idx, TRUE);
-							_app_listview_updateby_id (hmain, DATA_LISTVIEW_CURRENT, PR_UPDATE_TYPE);
+							ptr_rule = _app_addrule (rule, rule, NULL, ptr_log->direction, FWP_ACTION_PERMIT, ptr_log->protocol, ptr_log->af);
+							ptr_rule->weight = FWW_RULE_USER;
+							_app_ruleenable (ptr_rule, TRUE, FALSE);
+							_r_obj_addhashtableitem (ptr_rule->apps, app_hash, NULL);
+
+							_r_queuedlock_acquireexclusive (&lock_rules);
+							_r_obj_addlistitem (rules_list, _r_obj_reference (ptr_rule), &rule_idx);
+							_r_queuedlock_releaseexclusive (&lock_rules);
+
+							if (hmain)
+								_app_listview_addruleitem (hmain, ptr_rule, rule_idx, TRUE);
 						}
 
-						_app_profile_save (hwnd);
+						if (rule)
+							_r_obj_dereference (rule);
 
-						_r_obj_dereference (rule);
+						_r_obj_dereference (ptr_log);
 					}
-
-					_app_notify_freeobject (hwnd, ptr_app);
-
-					break;
+				}
+				else
+				{
+					rule_idx = (ULONG_PTR)(ctrl_id - IDX_RULES_SPECIAL);
+					ptr_rule = _app_getrulebyid (rule_idx);
+					if (ptr_rule)
+					{
+						BOOLEAN is_enable = !(ptr_rule->is_enabled && _r_obj_findhashtable (ptr_rule->apps, app_hash));
+						if (!_app_setruletoapp (hmain, ptr_rule, INT_ERROR, ptr_app, is_enable))
+						{
+							_r_obj_dereference (ptr_rule);
+							ptr_rule = NULL;
+						}
+					}
 				}
 
-				_app_notify_freeobject (hwnd, ptr_app);
-
-				if (!((ptr_rule->is_fordriver || ptr_rule->is_forservice) && _app_issystemhash (app_hash)))
+				if (ptr_rule)
 				{
-					is_remove = ptr_rule->is_enabled && _r_obj_findhashtable (ptr_rule->apps, app_hash);
-
-					if (is_remove)
+					_app_notify_freeobject (hwnd, ptr_app);
+					if (_wfp_isfiltersinstalled ())
 					{
-						_r_obj_removehashtableitem (ptr_rule->apps, app_hash);
-
-						if (_r_obj_isempty (ptr_rule->apps))
-							_app_ruleenable (ptr_rule, FALSE, TRUE);
-					}
-					else
-					{
-						_r_obj_addhashtableitem (ptr_rule->apps, app_hash, NULL);
-
-						_app_ruleenable (ptr_rule, TRUE, TRUE);
+						rules = _r_obj_createlist (1, NULL);
+						_r_obj_addlistitem (rules, ptr_rule, NULL);
+						_wfp_createrulefilters (_wfp_getenginehandle (), rules, DBG_ARG, FALSE);
+						_r_obj_dereference (rules);
 					}
 
 					if (hmain)
 					{
 						_app_listview_updateitemby_param (hmain, app_hash, TRUE);
 						_app_listview_updateitemby_param (hmain, rule_idx, FALSE);
-					}
-
-					if (_wfp_isfiltersinstalled ())
-					{
-						rules = _r_obj_createlist (0x02, NULL);
-
-						_r_obj_addlistitem (rules, ptr_rule, NULL);
-
-						_wfp_createrulefilters (_wfp_getenginehandle (), rules, DBG_ARG, FALSE);
-
-						_r_obj_dereference (rules);
-					}
-
-					if (hmain)
 						_app_listview_updateby_id (hmain, DATA_LISTVIEW_CURRENT, PR_UPDATE_TYPE);
+					}
 
+					_app_profile_save (hmain);
 					_r_obj_dereference (ptr_rule);
-					_r_obj_dereference (ptr_app);
-
-					_app_profile_save (hwnd);
 				}
 
+				_r_obj_dereference (ptr_app);
 				return FALSE;
 			}
 			else if (ctrl_id >= IDX_TIMER && ctrl_id <= (IDX_TIMER + (RTL_NUMBER_OF (timer_array) - 1)))
