@@ -2105,6 +2105,9 @@ VOID _app_command_checkbox (
 				}
 				else
 				{
+					if (_app_istimerset (ptr_app))
+						_app_timer_reset (NULL, ptr_app, FALSE);
+
 					_app_notify_freeobject (NULL, ptr_app);
 				}
 
@@ -2269,14 +2272,12 @@ VOID _app_command_delete (
 			if (!ptr_app)
 				continue;
 
-			if (!ptr_app->is_undeletable && (!_wfp_isfiltersinstalled () || _wfp_destroyfilters_array (_wfp_getenginehandle (), ptr_app->guids, DBG_ARG)))
+			if (!ptr_app->is_undeletable && _app_freeapplication (hwnd, hash_code))
 			{
 				_r_listview_deleteitem (hwnd, tab_context->listview_id, i);
 
 				_app_notify_freeobject (NULL, ptr_app);
-				_app_timer_reset (hwnd, ptr_app, FALSE);
-
-				_app_freeapplication (hwnd, hash_code);
+				_app_timer_reset (NULL, ptr_app, FALSE);
 			}
 
 			_r_obj_dereference (ptr_app);
@@ -2568,8 +2569,7 @@ VOID _app_command_openeditor (
 		}
 	}
 
-	context = _app_editor_createwindow (hwnd, ptr_rule, 0, TRUE);
-
+	context = _app_editor_createwindow (hwnd, ptr_rule, 0, TRUE, SIZE_MAX);
 	if (context)
 	{
 		_r_queuedlock_acquireexclusive (&lock_rules);
@@ -2625,16 +2625,11 @@ VOID _app_command_properties (
 			if (!ptr_app)
 				return;
 
-			context = _app_editor_createwindow (hwnd, ptr_app, 0, FALSE);
-
+			context = _app_editor_createwindow (hwnd, ptr_app, 0, FALSE, SIZE_MAX);
 			if (context)
 			{
-				_app_listview_lock (hwnd, tab_context->listview_id);
-				_app_setappiteminfo (hwnd, tab_context->listview_id, item_id, ptr_app);
-				_app_listview_unlock (hwnd, tab_context->listview_id);
-
+				_app_listview_updateitemby_param (hwnd, hash_code, TRUE);
 				_app_listview_updateby_id (hwnd, tab_context->listview_id, 0);
-
 				_app_editor_deletewindow (context);
 
 				_app_profile_save (hwnd);
@@ -2655,16 +2650,11 @@ VOID _app_command_properties (
 			if (!ptr_rule)
 				return;
 
-			context = _app_editor_createwindow (hwnd, ptr_rule, 0, TRUE);
-
+			context = _app_editor_createwindow (hwnd, ptr_rule, 0, TRUE, hash_code);
 			if (context)
 			{
-				_app_listview_lock (hwnd, tab_context->listview_id);
-				_app_setruleiteminfo (hwnd, tab_context->listview_id, item_id, ptr_rule, TRUE);
-				_app_listview_unlock (hwnd, tab_context->listview_id);
-
+				_app_listview_updateitemby_param (hwnd, hash_code, FALSE);
 				_app_listview_updateby_id (hwnd, tab_context->listview_id, 0);
-
 				_app_editor_deletewindow (context);
 
 				_app_profile_save (hwnd);
@@ -2798,13 +2788,11 @@ VOID _app_command_purgeunused (
 				if (!current_app)
 					continue;
 
-				if (current_app == ptr_app && _app_isappunused (ptr_app) &&
-					(!_wfp_isfiltersinstalled () || _wfp_destroyfilters_array (_wfp_getenginehandle (), ptr_app->guids, DBG_ARG)))
+				if (current_app == ptr_app && _app_isappunused (ptr_app) && _app_freeapplication (hwnd, ptr_app->app_hash))
 				{
 					_app_deleteappitem (hwnd, ptr_app->type, ptr_app->app_hash);
 					_app_notify_freeobject (NULL, ptr_app);
 					_app_timer_reset (NULL, ptr_app, FALSE);
-					_app_freeapplication (hwnd, ptr_app->app_hash);
 				}
 
 				_r_obj_dereference (current_app);

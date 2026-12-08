@@ -143,16 +143,9 @@ static VOID _app_network_update_udp_stats (
 	{
 		ptr_network->is_stats_initialized = FALSE;
 
-		return;
-	}
-
-	if (ptr_network->udp_created != created)
-	{
-		ptr_network->udp_created = created;
-		ptr_network->is_stats_initialized = FALSE;
-
 		_InterlockedExchange64 (&ptr_network->download_speed, 0);
 		_InterlockedExchange64 (&ptr_network->upload_speed, 0);
+		return;
 	}
 
 	_app_network_update_stats_values (ptr_network, snapshot.received, snapshot.sent);
@@ -337,7 +330,8 @@ VOID _app_network_generatetable (
 				tcp4_table->table[i].dwLocalPort,
 				0,
 				IPPROTO_TCP,
-				tcp4_table->table[i].dwState
+				tcp4_table->table[i].dwState,
+				0
 			);
 
 			ptr_network = _app_network_getitem (network_hash);
@@ -411,7 +405,8 @@ VOID _app_network_generatetable (
 				tcp6_table->table[i].dwLocalPort,
 				tcp6_table->table[i].dwLocalScopeId,
 				IPPROTO_TCP,
-				tcp6_table->table[i].dwState
+				tcp6_table->table[i].dwState,
+				0
 			);
 
 			ptr_network = _app_network_getitem (network_hash);
@@ -479,7 +474,19 @@ VOID _app_network_generatetable (
 
 			local_addr.S_un.S_addr = udp4_table->table[i].dwLocalAddr;
 
-			network_hash = _app_network_gethash (AF_INET, udp4_table->table[i].dwOwningPid, NULL, 0, 0, &local_addr, udp4_table->table[i].dwLocalPort, 0, IPPROTO_UDP, 0);
+			network_hash = _app_network_gethash (
+				AF_INET,
+				udp4_table->table[i].dwOwningPid,
+				NULL,
+				0,
+				0,
+				&local_addr,
+				udp4_table->table[i].dwLocalPort,
+				0,
+				IPPROTO_UDP,
+				0,
+				udp4_table->table[i].liCreateTimestamp.QuadPart
+			);
 
 			ptr_network = _app_network_getitem (network_hash);
 
@@ -535,7 +542,19 @@ VOID _app_network_generatetable (
 			if (_app_network_iswaitingconnection (udp6_table->table[i].dwOwningPid))
 				continue;
 
-			network_hash = _app_network_gethash (AF_INET6, udp6_table->table[i].dwOwningPid, NULL, 0, 0, udp6_table->table[i].ucLocalAddr, udp6_table->table[i].dwLocalPort, udp6_table->table[i].dwLocalScopeId, IPPROTO_UDP, 0);
+			network_hash = _app_network_gethash (
+				AF_INET6,
+				udp6_table->table[i].dwOwningPid,
+				NULL,
+				0,
+				0,
+				udp6_table->table[i].ucLocalAddr,
+				udp6_table->table[i].dwLocalPort,
+				udp6_table->table[i].dwLocalScopeId,
+				IPPROTO_UDP,
+				0,
+				udp6_table->table[i].liCreateTimestamp.QuadPart
+			);
 
 			ptr_network = _app_network_getitem (network_hash);
 
@@ -615,7 +634,8 @@ ULONG _app_network_gethash (
 	_In_opt_ ULONG local_port,
 	_In_ ULONG local_scope_id,
 	_In_ UINT8 proto,
-	_In_opt_ ULONG state
+	_In_opt_ ULONG state,
+	_In_ ULONG64 created
 )
 {
 	WCHAR local_address[LEN_IP_MAX] = {0}, remote_address[LEN_IP_MAX] = {0}, network_string[0x100];
@@ -629,17 +649,18 @@ ULONG _app_network_gethash (
 	_r_str_printf (
 		network_string,
 		RTL_NUMBER_OF (network_string),
-		L"%u_%" TEXT (PR_ULONG) L"_%s_%" TEXT (PR_ULONG) L"_%" TEXT (PR_ULONG) L"_%s_%" TEXT (PR_ULONG) L"_%" TEXT (PR_ULONG) L"_%u_%" TEXT (PR_ULONG),
+		L"%u_%" TEXT (PR_ULONG) L"_%s_%" TEXT (PR_ULONG) L"_%" TEXT (PR_ULONG) L"_%s_%" TEXT (PR_ULONG) L"_%" TEXT (PR_ULONG) L"_%u_%" TEXT (PR_ULONG) L"_%" TEXT (PRIu64),
 		af,
 		pid,
 		remote_address,
-		remote_port,
+		(ULONG)(USHORT)remote_port,
 		remote_scope_id,
 		local_address,
-		local_port,
+		(ULONG)(USHORT)local_port,
 		local_scope_id,
 		proto,
-		state
+		state,
+		created
 	);
 
 	return _r_str_gethash2 (network_string, TRUE);

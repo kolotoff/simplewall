@@ -59,7 +59,6 @@ typedef enum _ENUM_INSTALL_TYPE
 typedef enum _ENUM_INFO_DATA
 {
 	INFO_PATH = 1,
-	INFO_BYTES_DATA,
 	INFO_DISPLAY_NAME,
 	INFO_COMMENT,
 	INFO_HASH,
@@ -197,8 +196,6 @@ typedef struct _STATIC_DATA
 	HBITMAP hbmp_enable;
 	HBITMAP hbmp_allow;
 	HBITMAP hbmp_block;
-
-	HANDLE hmonitor_thread;
 
 	HFONT wnd_font;
 	HFONT hfont;
@@ -356,6 +353,7 @@ typedef struct _ITEM_APP_INFO
 	INT listview_id;
 
 	BOOLEAN is_loaded;
+	BOOLEAN is_loading;
 } ITEM_APP_INFO, *PITEM_APP_INFO;
 
 typedef struct _ITEM_FILTER_CONFIG
@@ -460,7 +458,6 @@ typedef struct _ITEM_NETWORK
 	ULONG64 last_bytes_in;
 	ULONG64 last_bytes_out;
 	ULONG64 last_stats_tick;
-	ULONG64 udp_created;
 
 	volatile LONG traffic_error;
 } ITEM_NETWORK, *PITEM_NETWORK;

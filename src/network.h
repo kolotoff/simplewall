@@ -55,7 +55,8 @@ ULONG _app_network_gethash (
 	_In_opt_ ULONG local_port,
 	_In_ ULONG local_scope_id,
 	_In_ UINT8 proto,
-	_In_opt_ ULONG state
+	_In_opt_ ULONG state,
+	_In_ ULONG64 created
 );
 
 BOOLEAN _app_network_getpath (

@@ -3,6 +3,8 @@
 
 #include "global.h"
 
+static R_QUEUED_LOCK app_hash_lock = PR_QUEUED_LOCK_INIT;
+
 _Success_ (return)
 BOOLEAN _app_getappinfo (
 	_In_ PITEM_APP ptr_app,
@@ -63,16 +65,18 @@ BOOLEAN _app_getappinfo (
 
 		case INFO_HASH:
 		{
-			PVOID ptr;
+			PR_STRING hash;
 
 			if (length != sizeof (PR_STRING))
 				return FALSE;
 
-			if (ptr_app->hash)
-			{
-				ptr = _r_obj_reference (ptr_app->hash);
+			_r_queuedlock_acquireshared (&app_hash_lock);
+			hash = _r_obj_referencesafe (ptr_app->hash);
+			_r_queuedlock_releaseshared (&app_hash_lock);
 
-				RtlCopyMemory (buffer, &ptr, length);
+			if (hash)
+			{
+				RtlCopyMemory (buffer, &hash, length);
 
 				return TRUE;
 			}
@@ -202,13 +206,6 @@ BOOLEAN _app_setappinfo (
 {
 	switch (info_data)
 	{
-		case INFO_BYTES_DATA:
-		{
-			_r_obj_movereference ((PVOID_PTR)&ptr_app->bytes, value);
-
-			return TRUE;
-		}
-
 		case INFO_COMMENT:
 		{
 			_r_obj_movereference ((PVOID_PTR)&ptr_app->comment, value);
@@ -218,7 +215,9 @@ BOOLEAN _app_setappinfo (
 
 		case INFO_HASH:
 		{
+			_r_queuedlock_acquireexclusive (&app_hash_lock);
 			_r_obj_movereference ((PVOID_PTR)&ptr_app->hash, value);
+			_r_queuedlock_releaseexclusive (&app_hash_lock);
 
 			return TRUE;
 		}
@@ -305,6 +304,25 @@ BOOLEAN _app_setappinfo (
 	}
 
 	return FALSE;
+}
+
+BOOLEAN _app_compareexchangeapphash (
+	_Inout_ PITEM_APP ptr_app,
+	_In_opt_ PR_STRING expected,
+	_In_opt_ PR_STRING update
+)
+{
+	BOOLEAN is_match;
+
+	_r_queuedlock_acquireexclusive (&app_hash_lock);
+	is_match = ptr_app->hash == expected;
+
+	if (is_match)
+		_r_obj_movereference ((PVOID_PTR)&ptr_app->hash, _r_obj_referencesafe (update));
+
+	_r_queuedlock_releaseexclusive (&app_hash_lock);
+
+	return is_match;
 }
 
 _Success_ (return)
@@ -403,6 +421,54 @@ BOOLEAN _app_getruleinfobyid (
 }
 
 _Ret_maybenull_
+static PR_BYTE _app_getidentitybytes (
+	_In_ ENUM_TYPE_DATA type,
+	_In_ PR_STRING path
+)
+{
+	SID_IDENTIFIER_AUTHORITY package_authority = SECURITY_APP_PACKAGE_AUTHORITY;
+	PR_BYTE bytes = NULL, sid;
+	EXPLICIT_ACCESS ea;
+	PVOID service_sd = NULL;
+	ULONG sd_length;
+	NTSTATUS status;
+
+	if (type == DATA_APP_UWP)
+	{
+		sid = _r_str_tosid (path);
+
+		if (!sid)
+			return NULL;
+
+		if (RtlEqualMemory (GetSidIdentifierAuthority (sid->buffer), &package_authority, sizeof (package_authority)) &&
+			*GetSidSubAuthorityCount (sid->buffer) && *GetSidSubAuthority (sid->buffer, 0) == SECURITY_APP_PACKAGE_BASE_RID)
+			return sid;
+
+		_r_obj_dereference (sid);
+	}
+	else if (type == DATA_APP_SERVICE)
+	{
+		status = _r_sys_getservicesid (&sid, path->buffer);
+
+		if (!NT_SUCCESS (status))
+			return NULL;
+
+		// WFP checks for FWP_ACTRL_MATCH_FILTER access in the self-relative descriptor.
+		_app_setexplicitaccess (&ea, NO_INHERITANCE, GRANT_ACCESS, FWP_ACTRL_MATCH_FILTER, sid->buffer);
+
+		if (BuildSecurityDescriptorW (NULL, NULL, 1, &ea, 0, NULL, NULL, &sd_length, &service_sd) == ERROR_SUCCESS && service_sd)
+		{
+			bytes = _r_obj_createbyte_ex (service_sd, sd_length);
+			LocalFree (service_sd);
+		}
+
+		_r_obj_dereference (sid);
+	}
+
+	return bytes;
+}
+
+_Ret_maybenull_
 PITEM_APP _app_addapplication (
 	_In_opt_ HWND hwnd,
 	_In_ ENUM_TYPE_DATA type,
@@ -482,6 +548,17 @@ PITEM_APP _app_addapplication (
 	}
 
 	ptr_app->original_path = _r_obj_createstring2 (&path_sr);
+
+	if (ptr_app->type == DATA_APP_SERVICE || ptr_app->type == DATA_APP_UWP)
+	{
+		ptr_app->bytes = _app_getidentitybytes (ptr_app->type, ptr_app->original_path);
+
+		if (!ptr_app->bytes)
+		{
+			_r_obj_dereference (ptr_app);
+			return NULL;
+		}
+	}
 
 	// fix "System" lowercase
 	if (is_ntoskrnl)
@@ -807,33 +884,120 @@ VOID _app_deleteappitem (
 		_r_listview_deleteitem (hwnd, listview_id, item_id);
 }
 
-VOID _app_freeapplication (
+BOOLEAN _app_freeapplication (
 	_In_opt_ HWND hwnd,
 	_In_ ULONG app_hash
 )
 {
-	PITEM_RULE ptr_rule;
-
-	if (hwnd)
+	typedef struct _RULE_STATE
 	{
-		_r_queuedlock_acquireshared (&lock_rules);
+		ULONG_PTR index;
+		BOOLEAN is_enabled;
+		BOOLEAN is_haveerrors;
+	} RULE_STATE, *PRULE_STATE;
 
-		for (ULONG_PTR i = 0; i < _r_obj_getlistsize (rules_list); i++)
+	PRULE_STATE ptr_state;
+	RULE_STATE state;
+	PITEM_APP ptr_app;
+	PITEM_RULE ptr_rule;
+	PR_ARRAY states = NULL;
+	PR_LIST rules = NULL;
+	BOOLEAN is_removed = FALSE;
+
+	_r_queuedlock_acquireexclusive (&lock_profile);
+	_r_queuedlock_acquireexclusive (&lock_transaction);
+
+	ptr_app = _app_getappitem (app_hash);
+
+	if (!ptr_app || ptr_app->is_undeletable)
+		goto CleanupExit;
+
+	states = _r_obj_createarray (sizeof (RULE_STATE), 0x04, NULL);
+	rules = _r_obj_createlist (0x04, &_r_obj_dereference);
+
+	_r_queuedlock_acquireexclusive (&lock_rules);
+
+	for (ULONG_PTR i = 0; i < _r_obj_getlistsize (rules_list); i++)
+	{
+		ptr_rule = (PITEM_RULE)_r_obj_getlistitem (rules_list, i);
+
+		if (!ptr_rule || ptr_rule->type != DATA_RULE_USER || !_r_obj_removehashtableitem (ptr_rule->apps, app_hash))
+			continue;
+
+		state.index = i;
+		state.is_enabled = !!ptr_rule->is_enabled;
+		state.is_haveerrors = !!ptr_rule->is_haveerrors;
+
+		_r_obj_addarrayitem (states, &state, NULL);
+		_r_obj_addlistitem (rules, _r_obj_reference (ptr_rule), NULL);
+
+		if (ptr_rule->is_enabled && !ptr_rule->is_forservice && !ptr_rule->is_fordriver && _r_obj_isempty2 (ptr_rule->apps))
 		{
-			ptr_rule = (PITEM_RULE)_r_obj_getlistitem (rules_list, i);
-
-			if (!ptr_rule || ptr_rule->type != DATA_RULE_USER)
-				continue;
-
-			_app_ruleremoveapp (hwnd, i, ptr_rule, app_hash);
+			ptr_rule->is_enabled = FALSE;
+			ptr_rule->is_haveerrors = FALSE;
 		}
-
-		_r_queuedlock_releaseshared (&lock_rules);
 	}
 
-	_r_queuedlock_acquireexclusive (&lock_apps);
-	_r_obj_removehashtableitem (apps_table, app_hash);
-	_r_queuedlock_releaseexclusive (&lock_apps);
+	_r_queuedlock_releaseexclusive (&lock_rules);
+
+	is_removed = _wfp_removeappfilters (_wfp_getenginehandle (), ptr_app, rules);
+
+	if (is_removed)
+	{
+		_r_queuedlock_acquireexclusive (&lock_apps);
+		_r_obj_removehashtableitem (apps_table, app_hash);
+		_r_queuedlock_releaseexclusive (&lock_apps);
+
+		for (ULONG_PTR i = 0; i < _r_obj_getlistsize (rules); i++)
+		{
+			ptr_rule = (PITEM_RULE)_r_obj_getlistitem (rules, i);
+			ptr_state = (PRULE_STATE)_r_obj_getarrayitem (states, i);
+
+			if (ptr_rule->is_readonly && ptr_rule->is_enabled != ptr_state->is_enabled)
+				_app_ruleenable (ptr_rule, !!ptr_rule->is_enabled, TRUE);
+		}
+	}
+	else
+	{
+		_r_queuedlock_acquireexclusive (&lock_rules);
+
+		for (ULONG_PTR i = 0; i < _r_obj_getlistsize (rules); i++)
+		{
+			ptr_rule = (PITEM_RULE)_r_obj_getlistitem (rules, i);
+			ptr_state = (PRULE_STATE)_r_obj_getarrayitem (states, i);
+
+			_r_obj_addhashtableitem (ptr_rule->apps, app_hash, NULL);
+			ptr_rule->is_enabled = ptr_state->is_enabled;
+			ptr_rule->is_haveerrors = ptr_state->is_haveerrors;
+		}
+
+		_r_queuedlock_releaseexclusive (&lock_rules);
+	}
+
+CleanupExit:
+
+	_r_queuedlock_releaseexclusive (&lock_transaction);
+	_r_queuedlock_releaseexclusive (&lock_profile);
+
+	if (is_removed && hwnd)
+	{
+		for (ULONG_PTR i = 0; i < _r_obj_getlistsize (rules); i++)
+		{
+			ptr_state = (PRULE_STATE)_r_obj_getarrayitem (states, i);
+			_app_listview_updateitemby_param (hwnd, ptr_state->index, FALSE);
+		}
+	}
+
+	if (rules)
+		_r_obj_dereference (rules);
+
+	if (states)
+		_r_obj_dereference (states);
+
+	if (ptr_app)
+		_r_obj_dereference (ptr_app);
+
+	return is_removed;
 }
 
 VOID _app_getcount (
@@ -993,26 +1157,6 @@ VOID _app_ruleenable (
 	}
 }
 
-VOID _app_ruleremoveapp (
-	_In_opt_ HWND hwnd,
-	_In_ ULONG_PTR item_id,
-	_In_ PITEM_RULE ptr_rule,
-	_In_ ULONG app_hash
-)
-{
-	if (!ptr_rule->apps || !_r_obj_removehashtableitem (ptr_rule->apps, app_hash))
-		return;
-
-	if (ptr_rule->is_enabled && !ptr_rule->is_forservice && !ptr_rule->is_fordriver && _r_obj_isempty2 (ptr_rule->apps))
-	{
-		ptr_rule->is_enabled = FALSE;
-		ptr_rule->is_haveerrors = FALSE;
-
-		if (hwnd && item_id != SIZE_MAX)
-			_app_listview_updateitemby_param (hwnd, item_id, FALSE);
-	}
-}
-
 BOOLEAN _app_ruleblocklistsetchange (
 	_Inout_ PITEM_RULE ptr_rule,
 	_In_ LONG new_state
@@ -1078,12 +1222,14 @@ VOID _app_ruleblocklistset (
 )
 {
 	PITEM_RULE ptr_rule;
+	PR_ARRAY indices;
 	PR_LIST rules;
-	ULONG_PTR changes_count = 0;
+	ULONG_PTR changes_count;
 
 	rules = _r_obj_createlist (0x10, &_r_obj_dereference);
+	indices = _r_obj_createarray (sizeof (ULONG_PTR), 0x10, NULL);
 
-	_r_queuedlock_acquireshared (&lock_rules);
+	_r_queuedlock_acquireexclusive (&lock_rules);
 
 	for (ULONG_PTR i = 0; i < _r_obj_getlistsize (rules_list); i++)
 	{
@@ -1095,34 +1241,36 @@ VOID _app_ruleblocklistset (
 		if (!_app_ruleblocklistsetstate (ptr_rule, spy_state, update_state, extra_state))
 			continue;
 
-		_app_ruleenable (ptr_rule, !!ptr_rule->is_enabled, FALSE);
-
-		changes_count += 1;
-
-		if (hwnd)
-			_app_listview_updateitemby_param (hwnd, i, FALSE);
-
-		if (is_instantapply)
-			_r_obj_addlistitem (rules, _r_obj_reference (ptr_rule), NULL); // dereference later!
+		_r_obj_addarrayitem (indices, &i, NULL);
+		_r_obj_addlistitem (rules, _r_obj_reference (ptr_rule), NULL);
 	}
 
-	_r_queuedlock_releaseshared (&lock_rules);
+	_r_queuedlock_releaseexclusive (&lock_rules);
+
+	changes_count = _r_obj_getlistsize (rules);
+
+	for (ULONG_PTR i = 0; i < changes_count; i++)
+	{
+		ptr_rule = (PITEM_RULE)_r_obj_getlistitem (rules, i);
+		_app_ruleenable (ptr_rule, !!ptr_rule->is_enabled, FALSE);
+
+		if (hwnd)
+			_app_listview_updateitemby_param (hwnd, *(PULONG_PTR)_r_obj_getarrayitem (indices, i), FALSE);
+	}
 
 	if (changes_count)
 	{
 		if (hwnd)
 			_app_listview_updateby_id (hwnd, DATA_RULE_BLOCKLIST, PR_UPDATE_TYPE | PR_UPDATE_NORESIZE);
 
-		if (is_instantapply)
-		{
-			if (!_r_obj_isempty2 (rules) && _wfp_isfiltersinstalled ())
-				_wfp_createrulefilters (_wfp_getenginehandle (), rules, DBG_ARG, FALSE);
-		}
+		if (is_instantapply && _wfp_isfiltersinstalled ())
+			_wfp_createrulefilters (_wfp_getenginehandle (), rules, DBG_ARG, FALSE);
 
 		_app_profile_save (hwnd); // required!
 	}
 
 	_r_obj_dereference (rules);
+	_r_obj_dereference (indices);
 }
 
 _Ret_maybenull_
@@ -1485,7 +1633,7 @@ VOID _app_profile_initialize ()
 	_r_obj_movereference ((PVOID_PTR)&profile_info.profile_path, _r_obj_concatstringrefs (3, path, &separator_sr, &profile_sr));
 }
 
-NTSTATUS _app_profile_load_fromresource (
+static NTSTATUS _app_profile_load_fromresource (
 	_Out_ PDB_INFORMATION db_info,
 	_In_ LPCWSTR resource_name
 )
@@ -1506,7 +1654,7 @@ NTSTATUS _app_profile_load_fromresource (
 	return status;
 }
 
-VOID _app_profile_load_fallback ()
+static VOID _app_profile_load_fallback ()
 {
 	PITEM_APP ptr_app;
 
@@ -1547,8 +1695,7 @@ VOID _app_profile_load_fallback ()
 	_app_setappinfobyhash (config.my_hash, INFO_IS_UNDELETABLE, LongToPtr (TRUE));
 }
 
-VOID _app_profile_load_internal (
-	_In_opt_ HWND hwnd,
+static NTSTATUS _app_profile_load_internal (
 	_In_ PR_STRING path,
 	_In_ LPCWSTR resource_name,
 	_Out_ PLONG64 out_timestamp
@@ -1583,20 +1730,12 @@ VOID _app_profile_load_internal (
 	if (NT_SUCCESS (status))
 	{
 		if (_app_db_parse (db_info, XML_TYPE_PROFILE_INTERNAL))
-			timestamp = db_info->timestamp;
-	}
-	else
-	{
-		if (status != STATUS_OBJECT_NAME_NOT_FOUND && status != STATUS_OBJECT_PATH_NOT_FOUND)
 		{
-			if (hwnd)
-			{
-				_r_show_errormessage (hwnd, L"Could not load internal profile!", NULL, status, ET_NATIVE);
-			}
-			else
-			{
-				_r_log (LOG_LEVEL_ERROR, NULL, L"_app_profile_load_internal", NULL, status);
-			}
+			timestamp = db_info->timestamp;
+		}
+		else
+		{
+			status = STATUS_DATA_ERROR;
 		}
 	}
 
@@ -1604,11 +1743,11 @@ VOID _app_profile_load_internal (
 
 	_app_db_destroy (&db_info_buffer);
 	_app_db_destroy (&db_info_file);
+
+	return status;
 }
 
-static VOID _app_profile_refresh (
-	_In_opt_ HWND hwnd
-)
+static VOID _app_profile_refresh ()
 {
 	// clear apps
 	_r_queuedlock_acquireexclusive (&lock_apps);
@@ -1628,15 +1767,47 @@ static VOID _app_profile_refresh (
 	// clear auto rules
 	_app_autorules_clear ();
 
-	if (!hwnd)
-		hwnd = _r_app_gethwnd ();
-
 	// generate services list
-	_app_package_getserviceslist (hwnd);
+	_app_package_getserviceslist (NULL);
 
 	// generate uwp packages list (win8+)
 	if (_r_sys_isosversiongreaterorequal (WINDOWS_8))
-		_app_package_getpackageslist (hwnd);
+		_app_package_getpackageslist (NULL);
+}
+
+static NTSTATUS _app_profile_load_defaults ()
+{
+	NTSTATUS status = STATUS_SUCCESS;
+
+	profile_info.profile_internal_timestamp = 0;
+
+	if (!_r_config_getboolean (L"IsInternalRulesDisabled", FALSE, NULL))
+		status = _app_profile_load_internal (profile_info.profile_path_internal, MAKEINTRESOURCE (IDR_PROFILE_INTERNAL), &profile_info.profile_internal_timestamp);
+
+	_app_profile_load_fallback ();
+
+	return status;
+}
+
+static BOOLEAN _app_profile_ismissing (
+	_In_ NTSTATUS status
+)
+{
+	return status == STATUS_OBJECT_NAME_NOT_FOUND || status == STATUS_OBJECT_PATH_NOT_FOUND;
+}
+
+static VOID _app_profile_reportinternalerror (
+	_In_opt_ HWND hwnd,
+	_In_ NTSTATUS status
+)
+{
+	if (NT_SUCCESS (status) || _app_profile_ismissing (status))
+		return;
+
+	if (hwnd)
+		_r_show_errormessage (hwnd, L"Could not load internal profile!", NULL, status, ET_NATIVE);
+	else
+		_r_log (LOG_LEVEL_ERROR, NULL, L"_app_profile_load_internal", NULL, status);
 }
 
 NTSTATUS _app_profile_load (
@@ -1645,88 +1816,129 @@ NTSTATUS _app_profile_load (
 )
 {
 	DB_INFORMATION db_info;
-	BOOLEAN is_update;
-	NTSTATUS backup_status, status;
+	PITEM_APP ptr_app;
+	ULONG_PTR enum_key = 0;
+	BOOLEAN has_profile = FALSE, is_update, needs_defaults;
+	NTSTATUS backup_status, internal_status = STATUS_SUCCESS, status;
+
+	_r_queuedlock_acquireexclusive (&lock_profile);
 
 	status = _app_db_initialize (&db_info, TRUE);
 
-	if (FAILED (status))
+	if (NT_SUCCESS (status))
 	{
-		if (hwnd)
+		status = _app_db_openfromfile (&db_info, path_custom ? path_custom : profile_info.profile_path, XML_TYPE_PROFILE);
+
+		if (!path_custom && !NT_SUCCESS (status))
 		{
-			_r_show_errormessage (hwnd, L"Could not initialize XML library!", NULL, status, ET_WINDOWS);
-		}
-		else
-		{
-			_r_log (LOG_LEVEL_ERROR, NULL, L"_app_db_initialize", NULL, status);
-		}
+			// Each input stream owns its reference until the reader is destroyed.
+			_app_db_destroy (&db_info);
+			backup_status = _app_db_initialize (&db_info, TRUE);
 
-		goto CleanupExit;
-	}
+			if (NT_SUCCESS (backup_status))
+				backup_status = _app_db_openfromfile (&db_info, profile_info.profile_path_backup, XML_TYPE_PROFILE);
 
-	if (path_custom)
-	{
-		status = _app_db_openfromfile (&db_info, path_custom, XML_TYPE_PROFILE);
-	}
-	else
-	{
-		_r_queuedlock_acquireshared (&lock_profile);
-
-		status = _app_db_openfromfile (&db_info, profile_info.profile_path, XML_TYPE_PROFILE);
-
-		if (!NT_SUCCESS (status))
-		{
-			backup_status = _app_db_openfromfile (&db_info, profile_info.profile_path_backup, XML_TYPE_PROFILE);
-
-			if (NT_SUCCESS (backup_status) || status == STATUS_OBJECT_NAME_NOT_FOUND || status == STATUS_OBJECT_PATH_NOT_FOUND)
+			if (NT_SUCCESS (backup_status) || _app_profile_ismissing (status))
 				status = backup_status;
 		}
 
-		_r_queuedlock_releaseshared (&lock_profile);
+		has_profile = NT_SUCCESS (status);
+
+		if (!path_custom && _app_profile_ismissing (status))
+			status = STATUS_SUCCESS;
 	}
 
-CleanupExit:
+	_r_queuedlock_acquireshared (&lock_apps);
+	needs_defaults = !path_custom && _r_obj_isempty2 (apps_table);
+	_r_queuedlock_releaseshared (&lock_apps);
 
-	is_update = (NT_SUCCESS (status) || !path_custom);
+	is_update = NT_SUCCESS (status) || needs_defaults;
 
 	if (is_update)
 	{
 		if (hwnd)
 			_app_listview_clearitems (hwnd);
 
-		_app_profile_refresh (hwnd);
-	}
+		_app_profile_refresh ();
 
-	if (NT_SUCCESS (status))
-	{
-		_app_db_parse (&db_info, XML_TYPE_PROFILE);
-	}
-	else
-	{
-		if (status != STATUS_OBJECT_NAME_NOT_FOUND && status != STATUS_OBJECT_PATH_NOT_FOUND)
+		if (has_profile)
+			_app_db_parse (&db_info, XML_TYPE_PROFILE);
+
+		internal_status = _app_profile_load_defaults ();
+
+		// The command-line installer exits immediately, so it cannot expire allowances.
+		if (!hwnd)
 		{
-			if (hwnd)
+			_r_queuedlock_acquireexclusive (&lock_apps);
+
+			while (_r_obj_enumhashtablepointer (apps_table, (PVOID_PTR)&ptr_app, NULL, &enum_key))
 			{
-				_r_show_errormessage (hwnd, L"Could not load profile!", NULL, status, ET_NATIVE);
+				if (ptr_app->timer)
+				{
+					ptr_app->timer = 0;
+					ptr_app->is_enabled = FALSE;
+				}
 			}
-			else
-			{
-				_r_log (LOG_LEVEL_ERROR, NULL, TEXT (__FUNCTION__), NULL, status);
-			}
+
+			_r_queuedlock_releaseexclusive (&lock_apps);
 		}
 	}
 
-	if (is_update)
+	_app_db_destroy (&db_info);
+	_r_queuedlock_releaseexclusive (&lock_profile);
+
+	if (!NT_SUCCESS (status))
 	{
-		// load internal rules!
-		if (!_r_config_getboolean (L"IsInternalRulesDisabled", FALSE, NULL))
-			_app_profile_load_internal (hwnd, profile_info.profile_path_internal, MAKEINTRESOURCE (IDR_PROFILE_INTERNAL), &profile_info.profile_internal_timestamp);
-
-		_app_profile_load_fallback ();
-
 		if (hwnd)
-			_app_listview_additems (hwnd);
+			_r_show_errormessage (hwnd, L"Could not load profile!", NULL, status, ET_NATIVE);
+		else
+			_r_log (LOG_LEVEL_ERROR, NULL, TEXT (__FUNCTION__), NULL, status);
 	}
+
+	if (is_update && hwnd)
+		_app_listview_additems (hwnd);
+
+	_app_profile_reportinternalerror (hwnd, internal_status);
+
+	return status;
+}
+
+static NTSTATUS _app_profile_write (
+	_In_ BOOLEAN force_backup,
+	_Out_ PNTSTATUS backup_status
+)
+{
+	DB_INFORMATION db_info;
+	LONG64 timestamp;
+	BOOLEAN is_backuprequired;
+	NTSTATUS status;
+
+	*backup_status = STATUS_SUCCESS;
+	status = _app_db_initialize (&db_info, FALSE);
+
+	if (FAILED (status))
+	{
+		_app_db_destroy (&db_info);
+		return status;
+	}
+
+	timestamp = _r_unixtime_now ();
+	is_backuprequired = force_backup;
+
+	if (!is_backuprequired && _r_config_getboolean (L"IsBackupProfile", TRUE, NULL))
+	{
+		if (!_r_fs_isexists (&profile_info.profile_path_backup->sr))
+			is_backuprequired = TRUE;
+
+		if (!is_backuprequired && (timestamp - _r_config_getlong64 (L"BackupTimestamp", 0, NULL) >= _r_config_getlong64 (L"BackupPeriod", BACKUP_HOURS_PERIOD, NULL)))
+			is_backuprequired = TRUE;
+	}
+
+	status = _app_db_savetofile (&db_info, profile_info.profile_path, XML_VERSION_MAXIMUM, XML_TYPE_PROFILE, timestamp,
+		is_backuprequired ? profile_info.profile_path_backup : NULL, backup_status);
+
+	if (NT_SUCCESS (status) && is_backuprequired && NT_SUCCESS (*backup_status))
+		_r_config_setlong64 (L"BackupTimestamp", timestamp, NULL);
 
 	_app_db_destroy (&db_info);
 
@@ -1737,46 +1949,10 @@ NTSTATUS _app_profile_save (
 	_In_opt_ HWND hwnd
 )
 {
-	DB_INFORMATION db_info;
-	LONG64 timestamp;
-	BOOLEAN is_backuprequired = FALSE;
 	NTSTATUS backup_status, status;
 
-	status = _app_db_initialize (&db_info, FALSE);
-
-	if (FAILED (status))
-	{
-		if (hwnd)
-		{
-			_r_show_errormessage (hwnd, L"Could not initialize XML library!", NULL, status, ET_WINDOWS);
-		}
-		else
-		{
-			_r_log (LOG_LEVEL_ERROR, NULL, L"_app_db_initialize", NULL, status);
-		}
-
-		return status;
-	}
-
-	timestamp = _r_unixtime_now ();
-
 	_r_queuedlock_acquireexclusive (&lock_profile);
-
-	if (_r_config_getboolean (L"IsBackupProfile", TRUE, NULL))
-	{
-		if (!_r_fs_isexists (&profile_info.profile_path_backup->sr))
-			is_backuprequired = TRUE;
-
-		if (!is_backuprequired && (timestamp - _r_config_getlong64 (L"BackupTimestamp", 0, NULL) >= _r_config_getlong64 (L"BackupPeriod", BACKUP_HOURS_PERIOD, NULL)))
-			is_backuprequired = TRUE;
-	}
-
-	status = _app_db_savetofile (&db_info, profile_info.profile_path, XML_VERSION_MAXIMUM, XML_TYPE_PROFILE, timestamp,
-		is_backuprequired ? profile_info.profile_path_backup : NULL, &backup_status);
-
-	if (NT_SUCCESS (status) && is_backuprequired && NT_SUCCESS (backup_status))
-		_r_config_setlong64 (L"BackupTimestamp", timestamp, NULL);
-
+	status = _app_profile_write (FALSE, &backup_status);
 	_r_queuedlock_releaseexclusive (&lock_profile);
 
 	if (!NT_SUCCESS (status))
@@ -1791,10 +1967,52 @@ NTSTATUS _app_profile_save (
 		}
 	}
 
-	_app_db_destroy (&db_info);
-
 	if (!NT_SUCCESS (backup_status))
 		_r_log (LOG_LEVEL_ERROR, NULL, L"_app_db_savetofile", profile_info.profile_path_backup->buffer, backup_status);
+
+	return status;
+}
+
+NTSTATUS _app_profile_reset (
+	_In_ HWND hwnd
+)
+{
+	NTSTATUS backup_status, internal_status, status;
+
+	_r_queuedlock_acquireexclusive (&lock_profile);
+
+	// Keep the timestamped recovery copy while preparing default settings.
+	status = _r_path_makebackup (&profile_info.profile_path->sr, FALSE);
+
+	if (_app_profile_ismissing (status))
+		status = _r_path_makebackup (&profile_info.profile_path_backup->sr, FALSE);
+
+	if (!NT_SUCCESS (status) && !_app_profile_ismissing (status))
+	{
+		_r_queuedlock_releaseexclusive (&lock_profile);
+		_r_show_errormessage (hwnd, L"Could not back up profile before reset!", NULL, status, ET_NATIVE);
+		return status;
+	}
+
+	_app_listview_clearitems (hwnd);
+	_app_profile_refresh ();
+	internal_status = _app_profile_load_defaults ();
+
+	status = _app_profile_write (TRUE, &backup_status);
+	_r_queuedlock_releaseexclusive (&lock_profile);
+
+	if (!NT_SUCCESS (status))
+	{
+		_app_profile_load (hwnd, NULL);
+		_r_show_errormessage (hwnd, L"Could not reset profile!", profile_info.profile_path->buffer, status, ET_NATIVE);
+		return status;
+	}
+
+	_app_listview_additems (hwnd);
+	_app_profile_reportinternalerror (hwnd, internal_status);
+
+	if (!NT_SUCCESS (backup_status))
+		_r_show_errormessage (hwnd, L"Could not update profile backup!", profile_info.profile_path_backup->buffer, backup_status, ET_NATIVE);
 
 	return status;
 }
@@ -2170,11 +2388,13 @@ PR_STRING _app_autorules_getappsignature (
 	if (ptr_app->type != DATA_APP_REGULAR || _r_obj_isstringempty (ptr_app->real_path))
 		return NULL;
 
-	// cached by the file information queue
-	if (_app_getappinfoparam2 (ptr_app->app_hash, 0, INFO_SIGNATURE_STRING, &string, sizeof (PR_STRING)))
+	if (!is_allowsync)
+	{
+		_app_getappinfoparam2 (ptr_app->app_hash, 0, INFO_SIGNATURE_STRING, &string, sizeof (string));
 		return string;
+	}
 
-	if (!is_allowsync || !_app_isappvalidbinary (ptr_app->real_path))
+	if (!_app_isappvalidbinary (ptr_app->real_path))
 		return NULL;
 
 	status = _r_fs_openfile (&hfile, &ptr_app->real_path->sr, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE | FILE_SHARE_WRITE, 0, FALSE);
@@ -2182,22 +2402,12 @@ PR_STRING _app_autorules_getappsignature (
 	if (!NT_SUCCESS (status))
 		return NULL;
 
-	// the cache entry is created by _app_addapplication for every valid binary
 	ptr_app_info = _app_getappinfobyhash2 (ptr_app->app_hash);
 
 	if (ptr_app_info)
 	{
-		// store into cache, so the next lookup is free
-		_app_getfilesignatureinfo (ptr_app_info, hfile);
-
-		if (!_r_obj_isstringempty (ptr_app_info->signature_info))
-			string = _r_obj_reference (ptr_app_info->signature_info);
-
+		string = _app_getfilesignatureinfo (ptr_app_info, hfile);
 		_r_obj_dereference (ptr_app_info);
-	}
-	else
-	{
-		string = NULL;
 	}
 
 	NtClose (hfile);
@@ -2265,18 +2475,77 @@ BOOLEAN _app_autorules_match (
 	return is_found;
 }
 
-// Applies the matching auto rule to an app nobody decided about yet.
-// Returns TRUE when a decision was made (the caller should save the profile).
+typedef struct _AUTORULE_DECISION
+{
+	PITEM_APP app;
+	PR_STRING signature;
+} AUTORULE_DECISION, *PAUTORULE_DECISION;
+
+BOOLEAN _app_autorules_applydecision (
+	_In_ HWND hwnd,
+	_In_ PVOID context
+)
+{
+	PAUTORULE_DECISION decision = (PAUTORULE_DECISION)context;
+	PITEM_APP ptr_app;
+	PR_LIST rules;
+	BOOLEAN had_errors, is_allow, is_applied = FALSE;
+
+	if (!decision)
+		return FALSE;
+
+	ptr_app = _app_getappitem (decision->app->app_hash);
+
+	if (!ptr_app)
+		return FALSE;
+
+	if (ptr_app != decision->app || ptr_app->is_enabled || ptr_app->is_silent || ptr_app->is_undeletable || _app_istimerset (ptr_app))
+		goto CleanupExit;
+
+	if (!_app_autorules_match (ptr_app, decision->signature, &is_allow))
+		goto CleanupExit;
+
+	had_errors = !!ptr_app->is_haveerrors;
+	ptr_app->is_enabled = is_allow;
+	ptr_app->is_silent = !is_allow;
+	is_applied = TRUE;
+
+	if (_wfp_isfiltersinstalled ())
+	{
+		rules = _r_obj_createlist (1, NULL);
+		_r_obj_addlistitem (rules, ptr_app, NULL);
+		is_applied = _wfp_createappfilters (_wfp_getenginehandle (), rules, DBG_ARG, FALSE);
+		_r_obj_dereference (rules);
+
+		if (!is_applied)
+		{
+			ptr_app->is_enabled = FALSE;
+			ptr_app->is_silent = FALSE;
+			ptr_app->is_haveerrors = had_errors;
+			goto CleanupExit;
+		}
+	}
+
+	_app_listview_updateitemby_param (hwnd, ptr_app->app_hash, TRUE);
+	_app_listview_updateby_id (hwnd, ptr_app->type, PR_UPDATE_TYPE);
+
+CleanupExit:
+
+	_r_obj_dereference (ptr_app);
+
+	return is_applied;
+}
+
 BOOLEAN _app_autorules_applytoapp (
 	_In_opt_ HWND hwnd,
 	_In_ PITEM_APP ptr_app,
 	_In_ BOOLEAN is_allowsync
 )
 {
-	PR_STRING signature = NULL;
-	PR_LIST rules;
+	AUTORULE_DECISION decision = {0};
+	PR_STRING signature;
 	HWND hmain;
-	BOOLEAN is_allow;
+	BOOLEAN is_allow, is_applied, is_match;
 
 	UNREFERENCED_PARAMETER (hwnd);
 
@@ -2290,50 +2559,47 @@ BOOLEAN _app_autorules_applytoapp (
 	if (ptr_app->is_enabled || ptr_app->is_silent || ptr_app->is_undeletable || _app_istimerset (ptr_app))
 		return FALSE;
 
-	// expensive signature checks happen once per app until the rules change
-	if (ptr_app->is_autorulechecked)
-		is_allowsync = FALSE;
-
-	if (_app_autorules_havepublisherrules ())
-		signature = _app_autorules_getappsignature (ptr_app, is_allowsync);
-
-	if (is_allowsync)
-		ptr_app->is_autorulechecked = TRUE;
-
-	if (!_app_autorules_match (ptr_app, signature, &is_allow))
-	{
-		if (signature)
-			_r_obj_dereference (signature);
-
-		return FALSE;
-	}
-
-	if (signature)
-		_r_obj_dereference (signature);
-
-	ptr_app->is_enabled = is_allow;
-	ptr_app->is_silent = !is_allow;
-
-	if (_wfp_isfiltersinstalled ())
-	{
-		rules = _r_obj_createlist (0x02, NULL);
-
-		_r_obj_addlistitem (rules, ptr_app, NULL);
-
-		_wfp_createappfilters (_wfp_getenginehandle (), rules, DBG_ARG, FALSE);
-
-		_r_obj_dereference (rules);
-	}
-
 	hmain = _r_app_gethwnd ();
 
-	if (hmain)
+	if (!hmain)
+		return FALSE;
+
+	decision.app = ptr_app;
+
+	if (!_app_autorules_match (ptr_app, NULL, &is_allow))
 	{
-		_app_listview_updateitemby_param (hmain, ptr_app->app_hash, TRUE);
-		_app_listview_updateby_id (hmain, ptr_app->type, PR_UPDATE_TYPE);
+		if (!_app_autorules_havepublisherrules ())
+			return FALSE;
+
+		if (!is_allowsync || ptr_app->is_autorulechecked)
+		{
+			signature = _app_autorules_getappsignature (ptr_app, FALSE);
+
+			if (!signature)
+				return FALSE;
+
+			is_match = _app_autorules_match (ptr_app, signature, &is_allow);
+			_r_obj_dereference (signature);
+
+			if (!is_match)
+				return FALSE;
+		}
+
+		// Confirm publisher matches against the file currently on disk.
+		decision.signature = _app_autorules_getappsignature (ptr_app, TRUE);
+		ptr_app->is_autorulechecked = TRUE;
+
+		if (!decision.signature)
+			return FALSE;
 	}
 
-	return TRUE;
+	// Serialize the policy mutation with manual decisions and profile reloads on the UI thread.
+	is_applied = !!_r_wnd_sendmessage (hmain, 0, WM_APP_AUTORULE_DECISION, 0, (LPARAM)&decision);
+
+	if (decision.signature)
+		_r_obj_dereference (decision.signature);
+
+	return is_applied;
 }
 
 // How many other apps are waiting in the notification queue and would be

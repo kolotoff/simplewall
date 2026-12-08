@@ -10,7 +10,6 @@ VOID _app_getapptooltipstring (
 	_In_opt_ PITEM_LOG ptr_log
 )
 {
-	PITEM_APP_INFO ptr_app_info;
 	R_STRINGBUILDER sb;
 	PR_STRING path = NULL;
 	PITEM_APP ptr_app;
@@ -82,16 +81,12 @@ VOID _app_getapptooltipstring (
 	}
 
 	// file version
-	ptr_app_info = _app_getappinfobyhash2 (app_hash);
-
-	if (ptr_app_info)
+	if (_app_getappinfoparam2 (app_hash, 0, INFO_VERSION_STRING, &value, sizeof (value)))
 	{
-		if (!_r_obj_isstringempty (ptr_app_info->version_info))
-		{
-			_r_obj_appendstringbuilder (&sb, SZ_TAB);
-			_r_obj_appendstringbuilder2 (&sb, &ptr_app_info->version_info->sr);
-			_r_obj_appendstringbuilder (&sb, SZ_CRLF);
-		}
+		_r_obj_appendstringbuilder (&sb, SZ_TAB);
+		_r_obj_appendstringbuilder2 (&sb, &value->sr);
+		_r_obj_appendstringbuilder (&sb, SZ_CRLF);
+		_r_obj_dereference (value);
 	}
 
 	// compile
@@ -131,22 +126,20 @@ VOID _app_getapptooltipstring (
 	}
 
 	// file signature
-	if (ptr_app_info)
+	if (_app_getappinfoparam2 (app_hash, 0, INFO_SIGNATURE_STRING, &value, sizeof (value)))
 	{
-		if (!_r_obj_isstringempty (ptr_app_info->signature_info))
-		{
-			string = _r_obj_concatstrings (
-				4,
-				_r_locale_getstring (IDS_SIGNATURE),
-				L":\r\n" SZ_TAB,
-				ptr_app_info->signature_info->buffer,
-				SZ_CRLF
-			);
+		string = _r_obj_concatstrings (
+			4,
+			_r_locale_getstring (IDS_SIGNATURE),
+			L":\r\n" SZ_TAB,
+			value->buffer,
+			SZ_CRLF
+		);
 
-			_r_obj_appendstringbuilder2 (buffer, &string->sr);
+		_r_obj_appendstringbuilder2 (buffer, &string->sr);
 
-			_r_obj_dereference (string);
-		}
+		_r_obj_dereference (string);
+		_r_obj_dereference (value);
 	}
 
 	_r_obj_deletestringbuilder (&sb);

@@ -205,103 +205,59 @@ PR_STRING _wfp_getlayername (
 }
 
 static BOOLEAN _wfp_addpolicyobjects (
-	_In_ HANDLE engine_handle,
-	_In_ BOOLEAN add_provider,
-	_In_ BOOLEAN add_sublayer
+	_In_ HANDLE engine_handle
 )
 {
 	FWPM_PROVIDER0 provider = {0};
 	FWPM_SUBLAYER0 sublayer = {0};
 	ULONG status;
 
-	if (add_provider)
+	provider.displayData.name = _r_app_getname ();
+	provider.displayData.description = _r_app_getname ();
+	provider.providerKey = GUID_WfpProvider;
+
+	if (!config.is_filterstemporary)
+		provider.flags = FWPM_PROVIDER_FLAG_PERSISTENT;
+
+	status = FwpmProviderAdd0 (engine_handle, &provider, NULL);
+
+	if (status != ERROR_SUCCESS)
 	{
-		provider.displayData.name = _r_app_getname ();
-		provider.displayData.description = _r_app_getname ();
-		provider.providerKey = GUID_WfpProvider;
+		_r_log (LOG_LEVEL_ERROR, &GUID_TrayIcon, L"FwpmProviderAdd0", NULL, status);
 
-		if (!config.is_filterstemporary)
-			provider.flags = FWPM_PROVIDER_FLAG_PERSISTENT;
-
-		status = FwpmProviderAdd0 (engine_handle, &provider, NULL);
-
-		if (status != ERROR_SUCCESS)
-		{
-			_r_log (LOG_LEVEL_ERROR, &GUID_TrayIcon, L"FwpmProviderAdd0", NULL, status);
-
-			return FALSE;
-		}
+		return FALSE;
 	}
 
-	if (add_sublayer)
+	sublayer.displayData.name = _r_app_getname ();
+	sublayer.displayData.description = _r_app_getname ();
+	sublayer.providerKey = (LPGUID)&GUID_WfpProvider;
+	sublayer.subLayerKey = GUID_WfpSublayer;
+	sublayer.weight = (UINT16)_r_config_getlong (L"SublayerWeight", FWW_SUBLAYER, NULL);
+
+	if (!config.is_filterstemporary)
+		sublayer.flags = FWPM_SUBLAYER_FLAG_PERSISTENT;
+
+	status = FwpmSubLayerAdd0 (engine_handle, &sublayer, NULL);
+
+	if (status != ERROR_SUCCESS)
 	{
-		sublayer.displayData.name = _r_app_getname ();
-		sublayer.displayData.description = _r_app_getname ();
-		sublayer.providerKey = (LPGUID)&GUID_WfpProvider;
-		sublayer.subLayerKey = GUID_WfpSublayer;
-		sublayer.weight = (UINT16)_r_config_getlong (L"SublayerWeight", FWW_SUBLAYER, NULL);
+		_r_log (LOG_LEVEL_ERROR, &GUID_TrayIcon, L"FwpmSubLayerAdd0", NULL, status);
 
-		if (!config.is_filterstemporary)
-			sublayer.flags = FWPM_SUBLAYER_FLAG_PERSISTENT;
-
-		status = FwpmSubLayerAdd0 (engine_handle, &sublayer, NULL);
-
-		if (status != ERROR_SUCCESS)
-		{
-			_r_log (LOG_LEVEL_ERROR, &GUID_TrayIcon, L"FwpmSubLayerAdd0", NULL, status);
-
-			return FALSE;
-		}
+		return FALSE;
 	}
 
 	return TRUE;
 }
 
-BOOLEAN _wfp_initialize (
+static VOID _wfp_initializeoptions (
 	_In_opt_ HWND hwnd,
 	_In_ HANDLE engine_handle
 )
 {
 	FWP_VALUE0 *fwp_query = NULL, val;
-	BOOLEAN is_providerexist, is_sublayerexist;
-	BOOLEAN is_success = TRUE; // already initialized
 	ULONG status;
 
 	_r_queuedlock_acquireexclusive (&lock_transaction);
-
-	_app_setenginesecurity (engine_handle);
-
-	// install engine provider and it's sublayer
-	is_providerexist = (_wfp_isproviderinstalled (engine_handle) != INSTALL_DISABLED);
-	is_sublayerexist = (_wfp_issublayerinstalled (engine_handle) != INSTALL_DISABLED);
-
-	if (!is_providerexist || !is_sublayerexist)
-	{
-		if (!_wfp_transact_start (engine_handle, DBG_ARG))
-		{
-			is_success = FALSE;
-
-			goto CleanupExit;
-		}
-
-		if (!_wfp_addpolicyobjects (engine_handle, !is_providerexist, !is_sublayerexist))
-		{
-			FwpmTransactionAbort0 (engine_handle);
-			is_success = FALSE;
-
-			goto CleanupExit;
-		}
-
-		if (!_wfp_transact_commit (engine_handle, DBG_ARG))
-		{
-			is_success = FALSE;
-
-			goto CleanupExit;
-		}
-	}
-
-	_app_setprovidersecurity (engine_handle, &GUID_WfpProvider, TRUE); // set provider security information
-	_app_setsublayersecurity (engine_handle, &GUID_WfpSublayer, TRUE); // set sublayer security information
 
 	// dropped packets logging (win7+)
 	if (!config.is_neteventset)
@@ -360,14 +316,10 @@ BOOLEAN _wfp_initialize (
 			_r_log (LOG_LEVEL_WARNING, NULL, L"FwpmEngineSetOption0", L"FWPM_ENGINE_PACKET_QUEUING", status);
 	}
 
-CleanupExit:
-
 	_r_queuedlock_releaseexclusive (&lock_transaction);
 
-	if (is_success && config.is_neteventset)
+	if (config.is_neteventset)
 		_wfp_logsubscribe (hwnd, engine_handle);
-
-	return is_success;
 }
 
 BOOLEAN _wfp_transact_start (
@@ -846,7 +798,11 @@ static ULONG _wfp_createrulefilter (
 			}
 
 			if (af != AF_UNSPEC && af != address_af)
+			{
+				result = ERROR_NOT_SUPPORTED;
+
 				goto CleanupExit;
+			}
 
 			af = address_af;
 			fwfc[count].fieldKey = (i == 0) ? FWPM_CONDITION_IP_REMOTE_ADDRESS : FWPM_CONDITION_IP_LOCAL_ADDRESS;
@@ -1469,6 +1425,7 @@ static BOOLEAN _wfp_replacefilters (
 	_In_ HANDLE engine_handle,
 	_In_opt_ PR_LIST apps,
 	_In_opt_ PR_LIST rules,
+	_In_opt_ PR_ARRAY removed_guids,
 	_In_ BOOLEAN is_full,
 	_In_ BOOLEAN is_changing_lifetime,
 	_In_ LPCWSTR file_name,
@@ -1511,6 +1468,9 @@ static BOOLEAN _wfp_replacefilters (
 	else
 	{
 		old_guids = _r_obj_createarray (sizeof (GUID), 0x10, NULL);
+
+		if (!_r_obj_isempty (removed_guids))
+			_r_obj_addarrayitems (old_guids, removed_guids->items, removed_guids->count);
 	}
 
 	updates = _r_obj_createarray (sizeof (WFP_FILTER_UPDATE), app_count + rule_count, NULL);
@@ -1545,10 +1505,10 @@ static BOOLEAN _wfp_replacefilters (
 	if (old_guids && !_wfp_deletefilterarray (engine_handle, old_guids, DBG_ARG_VAR))
 		goto AbortTransaction;
 
-	// WFP does not let us change the lifetime of an existing provider or sublayer.
+	// Create or replace the policy objects and their filters in the same transaction.
 	if (is_changing_lifetime)
 	{
-		if (!_wfp_deletepolicyobjects (engine_handle, old_callouts) || !_wfp_addpolicyobjects (engine_handle, TRUE, TRUE))
+		if (!_wfp_deletepolicyobjects (engine_handle, old_callouts) || !_wfp_addpolicyobjects (engine_handle))
 			goto AbortTransaction;
 	}
 
@@ -1676,7 +1636,7 @@ CleanupExit:
 	return is_success;
 }
 
-BOOLEAN _wfp_installfilters (
+static BOOLEAN _wfp_installfilters (
 	_In_ HANDLE engine_handle
 )
 {
@@ -1711,13 +1671,14 @@ BOOLEAN _wfp_installfilters (
 
 	_r_queuedlock_releaseshared (&lock_rules);
 
+	_app_setenginesecurity (engine_handle);
 	_app_setprovidersecurity (engine_handle, &GUID_WfpProvider, FALSE);
 	_app_setsublayersecurity (engine_handle, &GUID_WfpSublayer, FALSE);
 
 	install_type = config.is_filterstemporary ? INSTALL_ENABLED_TEMPORARY : INSTALL_ENABLED;
 	is_changing_lifetime = (_wfp_isproviderinstalled (engine_handle) != install_type) ||
 		(_wfp_issublayerinstalled (engine_handle) != install_type);
-	is_success = _wfp_replacefilters (engine_handle, apps, rules, TRUE, is_changing_lifetime, DBG_ARG);
+	is_success = _wfp_replacefilters (engine_handle, apps, rules, NULL, TRUE, is_changing_lifetime, DBG_ARG);
 
 	_app_setprovidersecurity (engine_handle, &GUID_WfpProvider, TRUE);
 	_app_setsublayersecurity (engine_handle, &GUID_WfpSublayer, TRUE);
@@ -1750,7 +1711,7 @@ BOOLEAN _wfp_createrulefilters (
 	if (install_type != INSTALL_DISABLED && !_r_obj_isempty (rules))
 	{
 		config.is_filterstemporary = (install_type == INSTALL_ENABLED_TEMPORARY);
-		is_success = _wfp_replacefilters (engine_handle, NULL, rules, FALSE, FALSE, DBG_ARG_VAR);
+		is_success = _wfp_replacefilters (engine_handle, NULL, rules, NULL, FALSE, FALSE, DBG_ARG_VAR);
 	}
 
 	_r_queuedlock_releaseexclusive (&lock_transaction);
@@ -1778,12 +1739,48 @@ BOOLEAN _wfp_createappfilters (
 	if (install_type != INSTALL_DISABLED && !_r_obj_isempty (apps))
 	{
 		config.is_filterstemporary = (install_type == INSTALL_ENABLED_TEMPORARY);
-		is_success = _wfp_replacefilters (engine_handle, apps, NULL, FALSE, FALSE, DBG_ARG_VAR);
+		is_success = _wfp_replacefilters (engine_handle, apps, NULL, NULL, FALSE, FALSE, DBG_ARG_VAR);
 	}
 
 	_r_queuedlock_releaseexclusive (&lock_transaction);
 
 	return is_success;
+}
+
+// The caller holds lock_transaction while changing the associated rules.
+BOOLEAN _wfp_removeappfilters (
+	_In_ HANDLE engine_handle,
+	_In_ PITEM_APP app,
+	_In_ PR_LIST rules
+)
+{
+	FWPM_PROVIDER0 *provider;
+	ULONG status;
+
+	if (_r_obj_isempty2 (app->guids) && _r_obj_isempty (rules))
+		return TRUE;
+
+	status = FwpmProviderGetByKey0 (engine_handle, &GUID_WfpProvider, &provider);
+
+	if (status == FWP_E_PROVIDER_NOT_FOUND)
+		return TRUE;
+
+	if (status != ERROR_SUCCESS)
+	{
+		_r_log (LOG_LEVEL_ERROR, &GUID_TrayIcon, L"FwpmProviderGetByKey0", NULL, status);
+
+		return FALSE;
+	}
+
+	config.is_filterstemporary = !(provider->flags & FWPM_PROVIDER_FLAG_PERSISTENT);
+	FwpmFreeMemory0 ((PVOID_PTR)&provider);
+
+	if (!_wfp_replacefilters (engine_handle, NULL, rules, app->guids, FALSE, FALSE, DBG_ARG))
+		return FALSE;
+
+	_r_obj_cleararray (app->guids);
+
+	return TRUE;
 }
 
 _Success_ (return == ERROR_SUCCESS)
@@ -2049,20 +2046,30 @@ BOOLEAN _wfp_enablefilters (
 	_In_ HANDLE engine_handle
 )
 {
-	BOOLEAN was_installed;
-
-	was_installed = (_wfp_isproviderinstalled (engine_handle) != INSTALL_DISABLED);
-
-	if (!_wfp_initialize (hwnd, engine_handle))
+	if (!_wfp_installfilters (engine_handle))
 		return FALSE;
 
-	if (_wfp_installfilters (engine_handle))
-		return TRUE;
+	_wfp_initializeoptions (hwnd, engine_handle);
 
-	if (!was_installed)
-		_wfp_uninitialize (engine_handle, TRUE);
+	return TRUE;
+}
 
-	return FALSE;
+BOOLEAN _wfp_disablefilters (
+	_In_opt_ HWND hwnd,
+	_In_ HANDLE engine_handle,
+	_In_ BOOLEAN is_change_windows_firewall
+)
+{
+	if (is_change_windows_firewall && !_wfp_firewallenable (TRUE))
+		return FALSE;
+
+	if (!_wfp_uninitialize (engine_handle, TRUE))
+		return FALSE;
+
+	if (_r_sys_isosversiongreaterorequal (WINDOWS_10))
+		_app_wufixenable (hwnd, FALSE);
+
+	return TRUE;
 }
 
 VOID NTAPI _wfp_applythread (
@@ -2090,21 +2097,18 @@ VOID NTAPI _wfp_applythread (
 
 		is_success = _wfp_enablefilters (hwnd, engine_handle);
 
-		if (is_success && context->is_change_windows_firewall)
-			_wfp_firewallenable (FALSE);
+		if (is_success)
+		{
+			if (context->is_change_windows_firewall)
+				_wfp_firewallenable (FALSE);
+
+			if (_r_sys_isosversiongreaterorequal (WINDOWS_10))
+				_app_wufixenable (hwnd, _r_config_getboolean (L"IsWUFixEnabled", FALSE, NULL));
+		}
 	}
 	else
 	{
-		// If requested, leave Windows Firewall active before removing simplewall's filters.
-		is_success = !context->is_change_windows_firewall || _wfp_firewallenable (TRUE);
-
-		if (is_success)
-			is_success = _wfp_uninitialize (engine_handle, TRUE);
-	}
-
-	if (is_success && _r_sys_isosversiongreaterorequal (WINDOWS_10))
-	{
-		_app_wufixenable (hwnd, context->is_install && _r_config_getboolean (L"IsWUFixEnabled", FALSE, NULL));
+		_wfp_disablefilters (hwnd, engine_handle, context->is_change_windows_firewall);
 	}
 
 	_app_restoreinterfacestate (hwnd, TRUE);

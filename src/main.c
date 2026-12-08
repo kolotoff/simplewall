@@ -583,7 +583,7 @@ VOID _app_config_apply (
 			if (hmenu)
 				_r_menu_checkitem (hmenu, IDM_USEAPPMONITOR_CHK, 0, MF_BYCOMMAND, new_val);
 
-			_app_fileloggingenable ();
+			_app_fileloggingenable (hwnd);
 
 			break;
 		}
@@ -2016,6 +2016,7 @@ INT_PTR CALLBACK DlgProc (
 			WCHAR internal_profile_version[0x40];
 			ENUM_INSTALL_TYPE install_type;
 			LONG dpi_value;
+			NTSTATUS profile_status;
 
 			// initialize vars
 			dpi_value = _r_dc_getwindowdpi (hwnd);
@@ -2043,23 +2044,14 @@ INT_PTR CALLBACK DlgProc (
 			// initialize tabs
 			_app_tabs_init (hwnd, dpi_value);
 
-			// load profile
-			_app_profile_load (hwnd, NULL);
-
-			// install filters
+			profile_status = _app_profile_load (hwnd, NULL);
 			install_type = _wfp_getinstalltype ();
+			config.is_filterstemporary = (install_type == INSTALL_ENABLED_TEMPORARY);
 
-			if (install_type != INSTALL_DISABLED)
-			{
-				if (install_type == INSTALL_ENABLED_TEMPORARY)
-					config.is_filterstemporary = TRUE;
-
+			if (install_type != INSTALL_DISABLED && NT_SUCCESS (profile_status))
 				_app_changefilters (hwnd, TRUE, TRUE);
-			}
 			else
-			{
 				_r_status_settext (hwnd, IDC_STATUSBAR, 0, _app_getstatelocale (install_type));
-			}
 
 			// initialize settings
 			_r_settings_addpage (IDD_SETTINGS_GENERAL, IDS_SETTINGS_GENERAL);
@@ -2088,7 +2080,7 @@ INT_PTR CALLBACK DlgProc (
 			// initialize tab
 			_app_settab_id (hwnd, _r_config_getlong (L"CurrentTab", IDC_APPS_PROFILE, NULL));
 
-			_app_fileloggingenable ();
+			_app_fileloggingenable (hwnd);
 
 			break;
 		}
@@ -2125,25 +2117,16 @@ INT_PTR CALLBACK DlgProc (
 
 		case RM_CONFIG_UPDATE:
 		{
-			_app_profile_load (hwnd, NULL);
-
-			_app_changefilters (hwnd, TRUE, FALSE);
+			if (NT_SUCCESS (_app_profile_load (hwnd, NULL)))
+				_app_changefilters (hwnd, TRUE, FALSE);
 
 			break;
 		}
 
 		case RM_CONFIG_RESET:
 		{
-			_r_queuedlock_acquireexclusive (&lock_rules_config);
-			_r_obj_clearhashtable (rules_config);
-			_r_queuedlock_releaseexclusive (&lock_rules_config);
-
-			_r_path_makebackup (&profile_info.profile_path->sr, TRUE);
-
-			_app_profile_initialize ();
-			_app_profile_load (hwnd, NULL);
-
-			_app_changefilters (hwnd, TRUE, FALSE);
+			if (NT_SUCCESS (_app_profile_reset (hwnd)))
+				_app_changefilters (hwnd, TRUE, FALSE);
 
 			break;
 		}
@@ -2226,6 +2209,18 @@ INT_PTR CALLBACK DlgProc (
 			return TRUE;
 		}
 
+		case WM_APP_MONITOR_UPDATE:
+		{
+			_app_filemonitor_update (hwnd);
+			return TRUE;
+		}
+
+		case WM_APP_AUTORULE_DECISION:
+		{
+			SetWindowLongPtrW (hwnd, DWLP_MSGRESULT, _app_autorules_applydecision (hwnd, (PVOID)lparam));
+			return TRUE;
+		}
+
 		case WM_NETWORK_UPDATE:
 		{
 			_app_network_printlistviewtable (_app_network_getcontext ());
@@ -2291,6 +2286,7 @@ INT_PTR CALLBACK DlgProc (
 
 		case WM_DESTROY:
 		{
+			_app_filemonitor_stop ();
 			_app_network_stop ();
 			_app_loginit (FALSE);
 
@@ -2564,7 +2560,8 @@ INT_PTR CALLBACK DlgProc (
 					if (_app_listview_islocked (hwnd, (INT)(INT_PTR)lpnmlv->hdr.idFrom))
 						break;
 
-					if (!(lpnmlv->uChanged & LVIF_STATE) || !lpnmlv->lParam)
+					if (!(lpnmlv->uChanged & LVIF_STATE) || !lpnmlv->lParam ||
+						!((lpnmlv->uOldState ^ lpnmlv->uNewState) & LVIS_STATEIMAGEMASK))
 						break;
 
 					if ((lpnmlv->hdr.idFrom >= IDC_APPS_PROFILE && lpnmlv->hdr.idFrom <= IDC_APPS_UWP))
@@ -2619,7 +2616,7 @@ INT_PTR CALLBACK DlgProc (
 					ULONG app_hash;
 					BOOLEAN is_changed = FALSE, is_enabled;
 
-					if ((lpnmlv->uChanged & LVIF_STATE) == 0)
+					if (!(lpnmlv->uChanged & LVIF_STATE) || !((lpnmlv->uOldState ^ lpnmlv->uNewState) & LVIS_STATEIMAGEMASK))
 						break;
 
 					if ((lpnmlv->uNewState & LVIS_STATEIMAGEMASK) == INDEXTOSTATEIMAGEMASK (1) || ((lpnmlv->uNewState & LVIS_STATEIMAGEMASK) == INDEXTOSTATEIMAGEMASK (2)))
@@ -2639,7 +2636,11 @@ INT_PTR CALLBACK DlgProc (
 
 							if (ptr_app->is_enabled != is_enabled)
 							{
+								if (is_enabled && _app_istimerset (ptr_app))
+									_app_timer_reset (NULL, ptr_app, FALSE);
+
 								ptr_app->is_enabled = is_enabled;
+								is_changed = TRUE;
 
 								_app_listview_lock (hwnd, (INT)(INT_PTR)lpnmlv->hdr.idFrom);
 								_app_setappiteminfo (hwnd, (INT)(INT_PTR)lpnmlv->hdr.idFrom, lpnmlv->iItem, ptr_app);
@@ -2660,8 +2661,6 @@ INT_PTR CALLBACK DlgProc (
 									_wfp_createappfilters (_wfp_getenginehandle (), rules, DBG_ARG, FALSE);
 
 									_r_obj_dereference (rules);
-
-									is_changed = TRUE;
 								}
 							}
 
@@ -2680,6 +2679,7 @@ INT_PTR CALLBACK DlgProc (
 								_app_listview_lock (hwnd, (INT)(INT_PTR)lpnmlv->hdr.idFrom);
 
 								_app_ruleenable (ptr_rule, is_enabled, TRUE);
+								is_changed = TRUE;
 								_app_setruleiteminfo (hwnd, (INT)(INT_PTR)lpnmlv->hdr.idFrom, lpnmlv->iItem, ptr_rule, TRUE);
 
 								_app_listview_unlock (hwnd, (INT)(INT_PTR)lpnmlv->hdr.idFrom);
@@ -2693,8 +2693,6 @@ INT_PTR CALLBACK DlgProc (
 									_wfp_createrulefilters (_wfp_getenginehandle (), rules, DBG_ARG, FALSE);
 
 									_r_obj_dereference (rules);
-
-									is_changed = TRUE;
 								}
 							}
 
@@ -3235,8 +3233,8 @@ INT_PTR CALLBACK DlgProc (
 					if (_wfp_isfiltersapplying ())
 						break;
 
-					_app_profile_load (hwnd, NULL);
-					_app_changefilters (hwnd, TRUE, FALSE);
+					if (NT_SUCCESS (_app_profile_load (hwnd, NULL)))
+						_app_changefilters (hwnd, TRUE, FALSE);
 
 					break;
 				}
@@ -3669,12 +3667,13 @@ BOOLEAN NTAPI _app_parseargs (
 					config.is_filterstemporary = TRUE;
 
 				_app_profile_initialize ();
-				_app_profile_load (NULL, NULL);
+				if (NT_SUCCESS (_app_profile_load (NULL, NULL)))
+				{
+					if (_wfp_enablefilters (NULL, hengine) && is_change_windows_firewall)
+						_wfp_firewallenable (FALSE);
 
-				if (_wfp_enablefilters (NULL, hengine) && is_change_windows_firewall)
-					_wfp_firewallenable (FALSE);
-
-				_wfp_uninitialize (hengine, FALSE);
+					_wfp_uninitialize (hengine, FALSE);
+				}
 			}
 
 			return TRUE;
@@ -3685,10 +3684,7 @@ BOOLEAN NTAPI _app_parseargs (
 			// -uninstall -silent never be implemented, only with confirmation, or every dumbass can disable filters!
 			// https://github.com/henrypp/simplewall/issues/1698#issuecomment-4532518363
 			if (_wfp_isfiltersinstalled () && _app_installmessage (NULL, FALSE, &is_change_windows_firewall))
-			{
-				if (!is_change_windows_firewall || _wfp_firewallenable (TRUE))
-					_wfp_uninitialize (hengine, TRUE);
-			}
+				_wfp_disablefilters (NULL, hengine, is_change_windows_firewall);
 
 			return TRUE;
 		}

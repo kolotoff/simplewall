@@ -873,6 +873,7 @@ BEGIN
 	IDS_AUTORULE_PENDING "%s (+%lu waiting)"
 	IDS_AUTORULE_KIND_PUBLISHER "publisher"
 	IDS_AUTORULE_KIND_PATH "path"
+	IDS_EDITOR_STALE "The app or rule changed while the editor was open. Reopen it to continue."
 END
 
 //

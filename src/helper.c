@@ -2,6 +2,9 @@
 // Copyright (c) 2016-2026 Henry++
 
 #include "global.h"
+#include <wctype.h>
+
+static R_QUEUED_LOCK file_information_lock = PR_QUEUED_LOCK_INIT;
 
 VOID NTAPI _app_dereferenceapp (
 	_In_ PVOID entry
@@ -25,6 +28,15 @@ VOID NTAPI _app_dereferenceapp (
 
 	if (ptr_item->real_path)
 		_r_obj_dereference (ptr_item->real_path);
+
+	if (ptr_item->comment)
+		_r_obj_dereference (ptr_item->comment);
+
+	if (ptr_item->hash)
+		_r_obj_dereference (ptr_item->hash);
+
+	if (ptr_item->bytes)
+		_r_obj_dereference (ptr_item->bytes);
 
 	if (ptr_item->guids)
 		_r_obj_dereference (ptr_item->guids);
@@ -485,52 +497,27 @@ BOOLEAN _app_getappinfoparam2 (
 		}
 
 		case INFO_SIGNATURE_STRING:
-		{
-			PVOID ptr;
-
-			if (length != sizeof (PVOID))
-			{
-				if (ptr_app_info)
-					_r_obj_dereference (ptr_app_info);
-
-				return FALSE;
-			}
-
-			if (ptr_app_info && !_r_obj_isstringempty (ptr_app_info->signature_info))
-			{
-				ptr = _r_obj_reference (ptr_app_info->signature_info);
-
-				RtlCopyMemory (buffer, &ptr, length);
-
-				_r_obj_dereference (ptr_app_info);
-
-				return TRUE;
-			}
-
-			break;
-		}
-
 		case INFO_VERSION_STRING:
 		{
-			PVOID ptr;
+			PR_STRING string = NULL;
 
-			if (length != sizeof (PVOID))
+			if (ptr_app_info && length == sizeof (PR_STRING))
 			{
-				if (ptr_app_info)
-					_r_obj_dereference (ptr_app_info);
-
-				return FALSE;
+				_r_queuedlock_acquireshared (&file_information_lock);
+				string = _r_obj_referencesafe (info_data == INFO_SIGNATURE_STRING ? ptr_app_info->signature_info : ptr_app_info->version_info);
+				_r_queuedlock_releaseshared (&file_information_lock);
 			}
 
-			if (ptr_app_info && !_r_obj_isstringempty (ptr_app_info->version_info))
+			if (string)
 			{
-				ptr = _r_obj_reference (ptr_app_info->version_info);
+				if (!_r_obj_isstringempty2 (string))
+				{
+					RtlCopyMemory (buffer, &string, length);
+					_r_obj_dereference (ptr_app_info);
+					return TRUE;
+				}
 
-				RtlCopyMemory (buffer, &ptr, length);
-
-				_r_obj_dereference (ptr_app_info);
-
-				return TRUE;
+				_r_obj_dereference (string);
 			}
 
 			break;
@@ -709,7 +696,9 @@ BOOLEAN _app_calculatefilehash (
 	HCATADMIN hcat_admin;
 	HINSTANCE hwintrust;
 	PBYTE file_hash;
-	ULONG file_hash_length = 0x20;
+	ULONG file_hash_length = 0;
+	BOOLEAN is_version2;
+	BOOL is_success;
 	NTSTATUS status;
 
 	if (_r_initonce_begin (&init_once))
@@ -732,46 +721,44 @@ BOOLEAN _app_calculatefilehash (
 	*out_hcat_admin = NULL;
 	*out_file_hash = NULL;
 
-	if (_CryptCATAdminAcquireContext2 && !_CryptCATAdminAcquireContext2 (&hcat_admin, &DriverActionVerify, algorithm_id, NULL, 0))
+	is_version2 = _CryptCATAdminAcquireContext2 && _CryptCATAdminCalcHashFromFileHandle2;
+
+	if (is_version2)
 	{
-		return FALSE;
+		if (!_CryptCATAdminAcquireContext2 (&hcat_admin, &DriverActionVerify, algorithm_id, NULL, 0))
+			return FALSE;
+
+		is_success = _CryptCATAdminCalcHashFromFileHandle2 (hcat_admin, hfile, &file_hash_length, NULL, 0);
 	}
 	else
 	{
+		if (algorithm_id && _r_str_compare (algorithm_id, BCRYPT_SHA1_ALGORITHM, TRUE) != 0)
+			return FALSE;
+
 		if (!CryptCATAdminAcquireContext (&hcat_admin, &DriverActionVerify, 0))
 			return FALSE;
+
+		is_success = CryptCATAdminCalcHashFromFileHandle (hfile, &file_hash_length, NULL, 0);
+	}
+
+	if (!file_hash_length || (!is_success && NtLastError () != ERROR_INSUFFICIENT_BUFFER))
+	{
+		CryptCATAdminReleaseContext (hcat_admin, 0);
+		return FALSE;
 	}
 
 	file_hash = (PBYTE)_r_mem_allocate (file_hash_length);
 
-	if (_CryptCATAdminCalcHashFromFileHandle2 && !_CryptCATAdminCalcHashFromFileHandle2 (hcat_admin, hfile, &file_hash_length, file_hash, 0))
-	{
-		file_hash = (PBYTE)_r_mem_reallocate (file_hash, file_hash_length);
-
-		if (!_CryptCATAdminCalcHashFromFileHandle2 (hcat_admin, hfile, &file_hash_length, file_hash, 0))
-		{
-			CryptCATAdminReleaseContext (hcat_admin, 0);
-
-			_r_mem_free (file_hash);
-
-			return FALSE;
-		}
-	}
+	if (is_version2)
+		is_success = _CryptCATAdminCalcHashFromFileHandle2 (hcat_admin, hfile, &file_hash_length, file_hash, 0);
 	else
+		is_success = CryptCATAdminCalcHashFromFileHandle (hfile, &file_hash_length, file_hash, 0);
+
+	if (!is_success)
 	{
-		if (!CryptCATAdminCalcHashFromFileHandle (hfile, &file_hash_length, file_hash, 0))
-		{
-			file_hash = (PBYTE)_r_mem_reallocate (file_hash, file_hash_length);
-
-			if (!CryptCATAdminCalcHashFromFileHandle (hfile, &file_hash_length, file_hash, 0))
-			{
-				CryptCATAdminReleaseContext (hcat_admin, 0);
-
-				_r_mem_free (file_hash);
-
-				return FALSE;
-			}
-		}
+		CryptCATAdminReleaseContext (hcat_admin, 0);
+		_r_mem_free (file_hash);
+		return FALSE;
 	}
 
 	*out_file_hash_length = file_hash_length;
@@ -904,6 +891,7 @@ NTSTATUS _app_verifyfilefromcatalog (
 	ULONG file_hash_length;
 	NTSTATUS status;
 
+	*signature_string = NULL;
 	status = _r_fs_getsize (NULL, hfile, &file_size);
 
 	if (!NT_SUCCESS (status))
@@ -922,6 +910,7 @@ NTSTATUS _app_verifyfilefromcatalog (
 
 	if (_app_calculatefilehash (hfile, algorithm_id, &file_hash, &file_hash_length, &hcat_admin))
 	{
+		status = TRUST_E_NOSIGNATURE;
 		hcat_info = CryptCATAdminEnumCatalogFromHash (hcat_admin, (PBYTE)file_hash, file_hash_length, 0, NULL);
 
 		if (hcat_info)
@@ -961,15 +950,14 @@ NTSTATUS _app_verifyfilefromcatalog (
 	}
 	else
 	{
-		*signature_string = NULL;
-
 		return TRUST_E_SUBJECT_FORM_UNKNOWN;
 	}
 
 	return status;
 }
 
-VOID _app_getfilesignatureinfo (
+_Ret_maybenull_
+PR_STRING _app_getfilesignatureinfo (
 	_Inout_ PITEM_APP_INFO ptr_app_info,
 	_In_ HANDLE hfile
 )
@@ -979,17 +967,6 @@ VOID _app_getfilesignatureinfo (
 	PR_STRING string = NULL;
 	LONG status;
 
-	// clean value
-	__try
-	{
-		if (ptr_app_info->signature_info)
-			_r_obj_clearreference ((PVOID_PTR)&ptr_app_info->signature_info);
-	}
-	__except (EXCEPTION_EXECUTE_HANDLER)
-	{
-		NOTHING;
-	}
-
 	file_info.cbStruct = sizeof (WINTRUST_FILE_INFO);
 	file_info.pcwszFilePath = ptr_app_info->path->buffer;
 	file_info.hFile = hfile;
@@ -998,20 +975,18 @@ VOID _app_getfilesignatureinfo (
 
 	if (status == TRUST_E_NOSIGNATURE)
 	{
-		status = _app_verifyfilefromcatalog (hfile, ptr_app_info->path->buffer, _r_sys_isosversiongreaterorequal (WINDOWS_8) ? BCRYPT_SHA256_ALGORITHM : NULL, &string);
+		if (_r_sys_isosversiongreaterorequal (WINDOWS_8))
+			status = _app_verifyfilefromcatalog (hfile, ptr_app_info->path->buffer, BCRYPT_SHA256_ALGORITHM, &string);
 
-		if (status == TRUST_E_NOSIGNATURE)
+		if (status == TRUST_E_NOSIGNATURE || status == TRUST_E_SUBJECT_FORM_UNKNOWN)
 			_app_verifyfilefromcatalog (hfile, ptr_app_info->path->buffer, BCRYPT_SHA1_ALGORITHM, &string);
 	}
 
-	__try
-	{
-		_r_obj_movereference ((PVOID_PTR)&ptr_app_info->signature_info, string);
-	}
-	__except (EXCEPTION_EXECUTE_HANDLER)
-	{
-		NOTHING;
-	}
+	_r_queuedlock_acquireexclusive (&file_information_lock);
+	_r_obj_movereference ((PVOID_PTR)&ptr_app_info->signature_info, _r_obj_referencesafe (string));
+	_r_queuedlock_releaseexclusive (&file_information_lock);
+
+	return string;
 }
 
 VOID _app_getfileversioninfo (
@@ -1022,21 +997,10 @@ VOID _app_getfileversioninfo (
 	PR_STRING version_string = NULL;
 	R_STORAGE ver_block = {0};
 	R_STRINGBUILDER sb;
-	HINSTANCE hlibrary;
+	HINSTANCE hlibrary = NULL;
 	PR_STRING string;
 	LCID lcid;
 	NTSTATUS status;
-
-	// clean value
-	__try
-	{
-		if (ptr_app_info->version_info)
-			_r_obj_clearreference ((PVOID_PTR)&ptr_app_info->version_info);
-	}
-	__except (EXCEPTION_EXECUTE_HANDLER)
-	{
-		NOTHING;
-	}
 
 	status = _r_sys_loadlibraryasresource (&hlibrary, &ptr_app_info->path->sr);
 
@@ -1099,31 +1063,37 @@ VOID _app_getfileversioninfo (
 
 CleanupExit:
 
-	ptr_app_info->version_info = version_string;
+	_r_queuedlock_acquireexclusive (&file_information_lock);
+	_r_obj_movereference ((PVOID_PTR)&ptr_app_info->version_info, version_string);
+	_r_queuedlock_releaseexclusive (&file_information_lock);
 
 	if (hlibrary)
 		_r_sys_freelibrary (hlibrary);
 }
 
-_Ret_maybenull_
-PR_STRING _app_getfilehashinfo (
+static VOID _app_getfilehashinfo (
 	_In_ HANDLE hfile,
 	_In_ ULONG app_hash
 )
 {
 	PITEM_APP ptr_app;
-	PR_STRING string;
+	PR_STRING string = NULL;
 
 	ptr_app = _app_getappitem (app_hash);
 
 	if (!ptr_app)
-		return NULL;
+		return;
 
-	_r_crypt_getfilehash (&string, BCRYPT_SHA256_ALGORITHM, NULL, hfile);
+	if (!_app_getappinfo (ptr_app, INFO_HASH, &string, sizeof (string)))
+	{
+		if (NT_SUCCESS (_r_crypt_getfilehash (&string, BCRYPT_SHA256_ALGORITHM, NULL, hfile)) && string)
+			_app_compareexchangeapphash (ptr_app, NULL, string);
+	}
 
-	_r_obj_movereference ((PVOID_PTR)&ptr_app->hash, string);
+	if (string)
+		_r_obj_dereference (string);
 
-	return ptr_app->hash;
+	_r_obj_dereference (ptr_app);
 }
 
 ULONG _app_addcolor (
@@ -1447,12 +1417,25 @@ BOOLEAN _app_parserulestring (
 	_Out_ PITEM_ADDRESS address
 )
 {
-	R_STRINGREF sr;
+	R_STRINGREF sr, trimmed_rule;
 
 	RtlZeroMemory (address, sizeof (ITEM_ADDRESS));
 
 	if (_r_obj_isstringempty (rule))
 		return TRUE;
+
+	trimmed_rule = *rule;
+
+	while (trimmed_rule.length && iswspace (trimmed_rule.buffer[0]))
+		_r_str_skiplength (&trimmed_rule, sizeof (WCHAR));
+
+	while (trimmed_rule.length && iswspace (trimmed_rule.buffer[_r_str_getlength2 (&trimmed_rule) - 1]))
+		trimmed_rule.length -= sizeof (WCHAR);
+
+	if (!trimmed_rule.length)
+		return FALSE;
+
+	rule = &trimmed_rule;
 
 	// parse rule string
 	if (!_app_preparserulestring (rule, address))
@@ -1580,79 +1563,196 @@ PR_STRING _app_resolveaddress_interlocked (
 	return current_string;
 }
 
-VOID _app_fileloggingenable ()
+typedef struct _FILE_MONITOR_CHANGE
 {
-	if (_r_config_getboolean (L"IsEnableAppMonitor", FALSE, NULL))
-	{
-		// TODO! rewrite this and watch FS changes through NtNotifyChangeDirectoryFile, then read file hash!
-		if (NT_SUCCESS (_r_sys_createthread (&config.hmonitor_thread, NtCurrentProcess (), &_app_timercallback, NULL, NULL, L"FileMonitor")))
-			NtResumeThread (config.hmonitor_thread, NULL);
-	}
-	else
-	{
-		if (config.hmonitor_thread)
-		{
-			_r_sys_terminatethread (config.hmonitor_thread, STATUS_CANCELLED);
-			NtClose (config.hmonitor_thread);
+	PITEM_APP app;
+	PR_STRING previous_hash;
+	PR_STRING current_hash;
+} FILE_MONITOR_CHANGE, *PFILE_MONITOR_CHANGE;
 
-			config.hmonitor_thread = NULL;
-		}
-	}
-}
+static R_QUEUED_LOCK file_monitor_lock = PR_QUEUED_LOCK_INIT;
+static HANDLE file_monitor_thread;
+static HANDLE file_monitor_stop_event;
+static PR_ARRAY file_monitor_changes;
 
-VOID NTAPI _app_timercallback (
-	_In_opt_ PVOID context
+static VOID NTAPI _app_filemonitor_releasechange (
+	_In_ PVOID entry
 )
 {
+	PFILE_MONITOR_CHANGE change = (PFILE_MONITOR_CHANGE)entry;
+
+	_r_obj_dereference (change->app);
+	_r_obj_dereference (change->previous_hash);
+	_r_obj_dereference (change->current_hash);
+}
+
+static VOID NTAPI _app_filemonitor_thread (
+	_In_ PVOID context
+)
+{
+	FILE_MONITOR_CHANGE change;
 	PITEM_APP ptr_app = NULL;
+	PR_ARRAY changes;
 	PR_LIST apps;
-	PR_STRING string;
+	HWND hwnd = (HWND)context;
 	ULONG_PTR enum_key;
 	NTSTATUS status;
 
 	apps = _r_obj_createlist (0x10, &_r_obj_dereference);
 
-	while (TRUE)
+	do
 	{
-		_r_queuedlock_acquireshared (&lock_apps);
-
 		enum_key = 0;
+		changes = _r_obj_createarray (sizeof (FILE_MONITOR_CHANGE), 0x10, &_app_filemonitor_releasechange);
+
+		_r_queuedlock_acquireshared (&lock_apps);
 
 		while (_r_obj_enumhashtablepointer (apps_table, (PVOID_PTR)&ptr_app, NULL, &enum_key))
 		{
-			if (!ptr_app->hash || !_app_isappvalidbinary (ptr_app->real_path) || !_app_isappused (ptr_app))
-				continue;
-
-			_r_obj_addlistitem (apps, _r_obj_reference (ptr_app), NULL);
+			if (_app_isappvalidbinary (ptr_app->real_path))
+				_r_obj_addlistitem (apps, _r_obj_reference (ptr_app), NULL);
 		}
 
 		_r_queuedlock_releaseshared (&lock_apps);
 
 		for (ULONG_PTR i = 0; i < _r_obj_getlistsize (apps); i++)
 		{
+			if (_r_sys_waitforsingleobject (file_monitor_stop_event, 0) != STATUS_TIMEOUT)
+				break;
+
 			ptr_app = (PITEM_APP)_r_obj_getlistitem (apps, i);
+			if (!ptr_app->is_haveerrors && !_app_isappused (ptr_app))
+				continue;
 
-			status = _r_crypt_getfilehash (&string, BCRYPT_SHA256_ALGORITHM, &ptr_app->real_path->sr, NULL);
+			if (!_app_getappinfo (ptr_app, INFO_HASH, &change.previous_hash, sizeof (change.previous_hash)))
+				continue;
 
+			status = _r_crypt_getfilehash (&change.current_hash, BCRYPT_SHA256_ALGORITHM, &ptr_app->real_path->sr, NULL);
 			if (NT_SUCCESS (status))
 			{
-				if (!_r_str_isequal (&ptr_app->hash->sr, &string->sr, TRUE))
+				if (!_r_str_isequal (&change.previous_hash->sr, &change.current_hash->sr, TRUE))
 				{
-					_r_obj_movereference ((PVOID_PTR)&ptr_app->hash, string);
+					change.app = _r_obj_reference (ptr_app);
+					_r_obj_addarrayitem (changes, &change, NULL);
+					continue;
+				}
 
-					_app_setappinfo (ptr_app, INFO_DISABLE, NULL);
-				}
-				else
-				{
-					_r_obj_dereference (string);
-				}
+				_r_obj_dereference (change.current_hash);
 			}
+
+			_r_obj_dereference (change.previous_hash);
 		}
 
 		_r_obj_clearlist (apps);
 
-		_r_sys_waitforsingleobject (NtCurrentThread (), _r_calc_minutes2milliseconds (10));
+		if (_r_obj_getarraysize (changes))
+		{
+			_r_queuedlock_acquireexclusive (&file_monitor_lock);
+			_r_obj_movereference ((PVOID_PTR)&file_monitor_changes, changes);
+			_r_queuedlock_releaseexclusive (&file_monitor_lock);
+
+			SendNotifyMessageW (hwnd, WM_APP_MONITOR_UPDATE, 0, 0);
+		}
+		else
+		{
+			_r_obj_dereference (changes);
+		}
 	}
+	while (_r_sys_waitforsingleobject (file_monitor_stop_event, _r_calc_minutes2milliseconds (10)) == STATUS_TIMEOUT);
+
+	_r_obj_dereference (apps);
+}
+
+VOID _app_filemonitor_stop ()
+{
+	if (!file_monitor_thread)
+		return;
+
+	NtSetEvent (file_monitor_stop_event, NULL);
+	_r_sys_waitforsingleobject (file_monitor_thread, INFINITE);
+	NtClose (file_monitor_thread);
+	NtClose (file_monitor_stop_event);
+	file_monitor_thread = NULL;
+	file_monitor_stop_event = NULL;
+	_r_obj_clearreference ((PVOID_PTR)&file_monitor_changes);
+}
+
+VOID _app_fileloggingenable (
+	_In_ HWND hwnd
+)
+{
+	NTSTATUS status;
+
+	if (!_r_config_getboolean (L"IsEnableAppMonitor", FALSE, NULL))
+	{
+		_app_filemonitor_stop ();
+		return;
+	}
+
+	if (file_monitor_thread)
+		return;
+
+	status = NtCreateEvent (&file_monitor_stop_event, EVENT_ALL_ACCESS, NULL, NotificationEvent, FALSE);
+	if (!NT_SUCCESS (status))
+	{
+		_r_log (LOG_LEVEL_WARNING, NULL, L"NtCreateEvent", L"FileMonitor", status);
+		return;
+	}
+
+	status = _r_sys_createthread (&file_monitor_thread, NtCurrentProcess (), &_app_filemonitor_thread, hwnd, NULL, L"FileMonitor");
+	if (!NT_SUCCESS (status))
+	{
+		_r_log (LOG_LEVEL_WARNING, NULL, L"_r_sys_createthread", L"FileMonitor", status);
+		NtClose (file_monitor_stop_event);
+		file_monitor_stop_event = NULL;
+		file_monitor_thread = NULL;
+		return;
+	}
+
+	NtResumeThread (file_monitor_thread, NULL);
+}
+
+VOID _app_filemonitor_update (
+	_In_ HWND hwnd
+)
+{
+	PFILE_MONITOR_CHANGE change;
+	PITEM_APP ptr_app;
+	PR_ARRAY changes;
+	BOOLEAN is_changed = FALSE;
+
+	_r_queuedlock_acquireexclusive (&file_monitor_lock);
+	changes = file_monitor_changes;
+	file_monitor_changes = NULL;
+	_r_queuedlock_releaseexclusive (&file_monitor_lock);
+
+	if (!changes)
+		return;
+
+	for (ULONG_PTR i = 0; i < _r_obj_getarraysize (changes); i++)
+	{
+		change = _r_obj_getarrayitem (changes, i);
+		ptr_app = _app_getappitem (change->app->app_hash);
+
+		if (ptr_app == change->app && _app_compareexchangeapphash (ptr_app, change->previous_hash, change->current_hash))
+		{
+			if (_app_timer_reset (hwnd, ptr_app, TRUE))
+				is_changed = TRUE;
+			else
+				_app_compareexchangeapphash (ptr_app, change->current_hash, change->previous_hash);
+		}
+
+		if (ptr_app)
+			_r_obj_dereference (ptr_app);
+	}
+
+	if (is_changed)
+	{
+		_app_listview_updateby_id (hwnd, DATA_LISTVIEW_CURRENT, PR_UPDATE_TYPE);
+		_app_profile_save (hwnd);
+	}
+
+	_r_obj_dereference (changes);
 }
 
 VOID _app_getfileinformation (
@@ -1663,22 +1763,15 @@ VOID _app_getfileinformation (
 )
 {
 	PITEM_APP_INFO ptr_app_info;
+	BOOLEAN is_queue;
 
-	if (_r_obj_isstringempty (path))
+	if (!_app_isappvalidbinary (path))
 		return;
 
-	ptr_app_info = _app_getappinfobyhash2 (app_hash);
+	_r_queuedlock_acquireexclusive (&lock_cache_information);
+	ptr_app_info = (PITEM_APP_INFO)_r_obj_findhashtablepointer (cache_information, app_hash);
 
-	if (ptr_app_info)
-	{
-		// all information are already set!
-		if (ptr_app_info->is_loaded)
-		{
-			_r_obj_dereference (ptr_app_info);
-			return;
-		}
-	}
-	else
+	if (!ptr_app_info)
 	{
 		ptr_app_info = (PITEM_APP_INFO)_r_obj_allocate (sizeof (ITEM_APP_INFO), &_app_dereferenceappinfo);
 
@@ -1687,19 +1780,27 @@ VOID _app_getfileinformation (
 		ptr_app_info->type = type;
 		ptr_app_info->listview_id = listview_id;
 
-		_r_queuedlock_acquireexclusive (&lock_cache_information);
-		_r_obj_addhashtablepointer (cache_information, app_hash, _r_obj_reference (ptr_app_info));
-		_r_queuedlock_releaseexclusive (&lock_cache_information);
+		if (_r_obj_addhashtablepointer (cache_information, app_hash, ptr_app_info))
+			_r_obj_reference (ptr_app_info);
 	}
 
-	// check for binary path is valid
-	if (_app_isappvalidbinary (path))
+	_r_queuedlock_releaseexclusive (&lock_cache_information);
+
+	_r_queuedlock_acquireexclusive (&file_information_lock);
+	is_queue = !ptr_app_info->is_loaded && !ptr_app_info->is_loading;
+
+	if (is_queue)
+		ptr_app_info->is_loading = TRUE;
+
+	_r_queuedlock_releaseexclusive (&file_information_lock);
+
+	if (is_queue)
 	{
 		_r_workqueue_queueitem (&file_queue, &_app_queue_fileinformation, ptr_app_info);
 	}
 	else
 	{
-		_r_obj_dereference (ptr_app_info); // cleanup!
+		_r_obj_dereference (ptr_app_info);
 	}
 }
 
@@ -1727,14 +1828,12 @@ VOID NTAPI _app_queue_fileinformation (
 )
 {
 	PITEM_APP_INFO ptr_app_info;
+	PR_STRING signature;
 	HANDLE hfile;
 	HWND hwnd;
 	NTSTATUS status;
 
 	ptr_app_info = (PITEM_APP_INFO)arglist;
-
-	if (ptr_app_info->is_loaded)
-		return;
 
 	hwnd = _r_app_gethwnd ();
 
@@ -1745,7 +1844,7 @@ VOID NTAPI _app_queue_fileinformation (
 		if (status != STATUS_OBJECT_NAME_NOT_FOUND && status != STATUS_OBJECT_PATH_NOT_FOUND && status != STATUS_ACCESS_DENIED)
 			_r_log (LOG_LEVEL_ERROR, NULL, L"_r_fs_openfile", ptr_app_info->path->buffer, status);
 
-		return;
+		goto CleanupExit;
 	}
 
 	// query app icon
@@ -1753,7 +1852,12 @@ VOID NTAPI _app_queue_fileinformation (
 
 	// query certificate information
 	if (_r_config_getboolean (L"IsCertificatesEnabled", TRUE, NULL))
-		_app_getfilesignatureinfo (ptr_app_info, hfile);
+	{
+		signature = _app_getfilesignatureinfo (ptr_app_info, hfile);
+
+		if (signature)
+			_r_obj_dereference (signature);
+	}
 
 	// query version info
 	_app_getfileversioninfo (ptr_app_info);
@@ -1766,11 +1870,16 @@ VOID NTAPI _app_queue_fileinformation (
 	if (hwnd && _r_wnd_isvisible (hwnd, FALSE) && ptr_app_info->listview_id != 0)
 		_r_listview_redraw (hwnd, ptr_app_info->listview_id);
 
-	ptr_app_info->is_loaded = TRUE;
+	NtClose (hfile);
+
+CleanupExit:
+
+	_r_queuedlock_acquireexclusive (&file_information_lock);
+	ptr_app_info->is_loaded = NT_SUCCESS (status);
+	ptr_app_info->is_loading = FALSE;
+	_r_queuedlock_releaseexclusive (&file_information_lock);
 
 	_r_obj_dereference (ptr_app_info);
-
-	NtClose (hfile);
 }
 
 VOID NTAPI _app_queue_notifyinformation (
@@ -1808,7 +1917,7 @@ VOID NTAPI _app_queue_notifyinformation (
 
 				if (NT_SUCCESS (status))
 				{
-					_app_getfilesignatureinfo (ptr_app_info, hfile);
+					details.signature = _app_getfilesignatureinfo (ptr_app_info, hfile);
 
 					NtClose (hfile);
 				}
@@ -1818,7 +1927,7 @@ VOID NTAPI _app_queue_notifyinformation (
 		}
 	}
 
-	for (ULONG i = 0; i < attempts; i++)
+	for (ULONG i = 0; !details.signature && i < attempts; i++)
 	{
 		if (_app_getappinfoparam2 (ptr_log->app_hash, 0, INFO_SIGNATURE_STRING, &details.signature, sizeof (PR_STRING)))
 			break;
@@ -1905,16 +2014,22 @@ BOOLEAN _app_wufixenabled ()
 static BOOLEAN _app_wufixhelper (
 	_In_ SC_HANDLE hsvcmgr,
 	_In_ LPCWSTR service_name,
-	_In_ LPCWSTR k_value,
 	_In_ BOOLEAN is_enable
 )
 {
+	const DWORD registry_flags = RRF_NOEXPAND | RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ;
+	R_STRINGREF svchost_name = PR_STRINGREF_INIT (PATH_SVCHOST), wusvc_name = PR_STRINGREF_INIT (PATH_WUSVC);
 	SERVICE_STATUS svc_status;
-	WCHAR reg_key[0x80], reg_value[0x80];
-	PR_STRING image_path;
+	R_STRINGREF executable, prefix, suffix;
+	PCR_STRINGREF old_name, new_name;
+	WCHAR reg_key[0x80];
+	PWSTR image_path = NULL, begin, end;
+	PR_STRING new_path;
 	SC_HANDLE hsvc;
 	HANDLE hkey;
-	BOOLEAN is_enabled, is_success = FALSE;
+	DWORD image_size, image_type;
+	LSTATUS reg_status;
+	BOOLEAN is_quoted, is_success = FALSE;
 	NTSTATUS status;
 
 	_r_str_printf (reg_key, RTL_NUMBER_OF (reg_key), L"SYSTEM\\CurrentControlSet\\Services\\%s", service_name);
@@ -1931,32 +2046,66 @@ static BOOLEAN _app_wufixhelper (
 		return FALSE;
 	}
 
-	// query service path
-	status = _r_reg_querystring (hkey, L"ImagePath", &image_path, NULL);
+	reg_status = RegGetValueW (hkey, NULL, L"ImagePath", registry_flags, NULL, NULL, &image_size);
+	if (reg_status == ERROR_SUCCESS && image_size < sizeof (WCHAR))
+		reg_status = ERROR_INVALID_DATA;
 
-	if (!NT_SUCCESS (status))
+	if (reg_status == ERROR_SUCCESS)
 	{
-		_r_log (LOG_LEVEL_INFO, NULL, L"_r_reg_querystring", reg_key, status);
+		image_path = _r_mem_allocate (image_size);
+		reg_status = RegGetValueW (hkey, NULL, L"ImagePath", registry_flags, &image_type, image_path, &image_size);
+	}
+
+	if (reg_status != ERROR_SUCCESS)
+	{
+		_r_log (LOG_LEVEL_INFO, NULL, L"RegGetValueW", reg_key, reg_status);
 
 		goto CleanupExit;
 	}
 
-	is_enabled = _r_str_isstartswith (&image_path->sr, &config.wusvc_path->sr, TRUE) ||
-		_r_str_isstartswith2 (&image_path->sr, L"%systemroot%\\system32\\wusvc.exe", TRUE);
+	begin = image_path;
+	while (iswspace (*begin))
+		begin += 1;
 
-	_r_obj_dereference (image_path);
+	is_quoted = (*begin == L'"');
+	if (is_quoted)
+		begin += 1;
 
-	if (is_enable == is_enabled)
-	{
-		is_success = TRUE;
+	end = begin;
+	while (*end && (is_quoted ? *end != L'"' : !iswspace (*end)))
+		end += 1;
 
+	if (is_quoted && (*end != L'"' || (end[1] && !iswspace (end[1]))))
 		goto CleanupExit;
+
+	_r_obj_initializestringref_ex (&executable, begin, (end - begin) * sizeof (WCHAR));
+
+	// Only switch between the system service host and simplewall's alias.
+	if (is_enable)
+	{
+		old_name = &svchost_name;
+		new_name = &wusvc_name;
+		is_success = !_r_str_isequal (&executable, &config.svchost_path->sr, TRUE) &&
+			!_r_str_isequal2 (&executable, L"%systemroot%\\system32" PATH_SVCHOST, TRUE);
+	}
+	else
+	{
+		old_name = &wusvc_name;
+		new_name = &svchost_name;
+		is_success = !_r_str_isequal (&executable, &config.wusvc_path->sr, TRUE) &&
+			!_r_str_isequal2 (&executable, L"%systemroot%\\system32" PATH_WUSVC, TRUE);
 	}
 
-	// set new image path
-	_r_str_printf (reg_value, RTL_NUMBER_OF (reg_value), L"%%systemroot%%\\system32%s -k %s -p", is_enable ? PATH_WUSVC : PATH_SVCHOST, k_value);
+	if (is_success)
+		goto CleanupExit;
 
-	status = _r_reg_setvalue (hkey, L"ImagePath", REG_EXPAND_SZ, reg_value, (ULONG)(_r_str_getlength (reg_value) * sizeof (WCHAR) + sizeof (UNICODE_NULL)));
+	// Retain the original directory, quoting, value type and service parameters.
+	_r_obj_initializestringref_ex (&prefix, image_path, (end - image_path) * sizeof (WCHAR) - old_name->length);
+	_r_obj_initializestringref (&suffix, end);
+	new_path = _r_obj_concatstringrefs (3, &prefix, new_name, &suffix);
+
+	status = _r_reg_setvalue (hkey, L"ImagePath", image_type, new_path->buffer, (ULONG)(new_path->length + sizeof (UNICODE_NULL)));
+	_r_obj_dereference (new_path);
 
 	if (!NT_SUCCESS (status))
 	{
@@ -1983,13 +2132,16 @@ static BOOLEAN _app_wufixhelper (
 
 CleanupExit:
 
+	if (image_path)
+		_r_mem_free (image_path);
+
 	NtClose (hkey);
 
 	return is_success;
 }
 
 VOID _app_wufixenable (
-	_In_ HWND hwnd,
+	_In_opt_ HWND hwnd,
 	_In_ BOOLEAN is_enable
 )
 {
@@ -2042,29 +2194,30 @@ VOID _app_wufixenable (
 			goto CleanupExit;
 	}
 
-	is_success = _app_wufixhelper (hsvcmgr, L"wuauserv", L"netsvcs", is_enable);
-	is_success &= _app_wufixhelper (hsvcmgr, L"DoSvc", L"NetworkService", is_enable);
-	is_success &= _app_wufixhelper (hsvcmgr, L"UsoSvc", L"netsvcs", is_enable);
+	is_success = _app_wufixhelper (hsvcmgr, L"wuauserv", is_enable);
+	is_success &= _app_wufixhelper (hsvcmgr, L"DoSvc", is_enable);
+	is_success &= _app_wufixhelper (hsvcmgr, L"UsoSvc", is_enable);
 
 	if (!is_success)
 		goto CleanupExit;
 
 	if (!is_enable)
 	{
-		if (_r_fs_isexists (&config.wusvc_path->sr))
-		{
-			ptr_app = _app_getappitem (_r_str_gethash (&config.wusvc_path->sr, TRUE));
+		ptr_app = _app_getappitem (config.wusvc_hash);
 
-			if (ptr_app)
-			{
-				_app_setappinfo (ptr_app, INFO_DISABLE, LongToPtr (FALSE));
+		if (ptr_app)
+		{
+			is_success = _app_setappinfo (ptr_app, INFO_DISABLE, NULL);
+			if (is_success)
 				_app_setappinfo (ptr_app, INFO_IS_UNDELETABLE, LongToPtr (FALSE));
 
-				_r_obj_dereference (ptr_app);
-			}
-
-			_r_fs_deletefile (&config.wusvc_path->sr, NULL);
+			_r_obj_dereference (ptr_app);
+			if (!is_success)
+				goto CleanupExit;
 		}
+
+		if (_r_fs_isexists (&config.wusvc_path->sr))
+			_r_fs_deletefile (&config.wusvc_path->sr, NULL);
 	}
 
 	_r_config_setboolean (L"IsWUFixEnabled", is_enable, NULL);

@@ -23,7 +23,9 @@ typedef struct _EDITOR_CONTEXT
 		INT item_id;
 	};
 
+	ULONG_PTR rule_idx;
 	INT page_id;
+	BOOLEAN initial_enabled;
 
 	BOOLEAN is_settorules;
 } EDITOR_CONTEXT, *PEDITOR_CONTEXT;
@@ -40,7 +42,8 @@ PEDITOR_CONTEXT _app_editor_createwindow (
 	_In_opt_ HWND hwnd,
 	_In_ PVOID lparam,
 	_In_ INT page_id,
-	_In_ BOOLEAN is_settorules
+	_In_ BOOLEAN is_settorules,
+	_In_ ULONG_PTR rule_idx
 );
 
 _Ret_maybenull_

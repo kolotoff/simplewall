@@ -77,6 +77,9 @@ BOOLEAN _app_notify_command (
 
 	if (button_id == IDC_ALLOW_BTN || button_id == IDC_BLOCK_BTN)
 	{
+		if (seconds <= 0 && _app_istimerset (ptr_app))
+			_app_timer_reset (NULL, ptr_app, FALSE);
+
 		ptr_app->is_enabled = (button_id == IDC_ALLOW_BTN);
 		ptr_app->is_silent = (button_id == IDC_BLOCK_BTN);
 
@@ -162,7 +165,7 @@ VOID _app_notify_freeobject (
 	if (ptr_app->notification)
 		_r_obj_clearreference ((PVOID_PTR)&ptr_app->notification);
 
-	if (hwnd)
+	if (hwnd && _app_notify_getapp_id (hwnd) == ptr_app->app_hash)
 	{
 		if (_app_notify_getnextapp_id (hwnd) != 0)
 		{
@@ -405,16 +408,14 @@ VOID _app_notify_show (
 // play notification sound even when system have "nosound" mode
 VOID _app_notify_playsound ()
 {
-	static volatile PR_STRING cached_path = NULL;
+	static PR_STRING cached_path = NULL;
 
-	PR_STRING current_path, path;
+	PR_STRING path;
 	HANDLE hkey;
 	ULONG flags = SND_ASYNC | SND_NODEFAULT | SND_NOWAIT | SND_SENTRY;
 	NTSTATUS status;
 
-	current_path = (PR_STRING)_InterlockedCompareExchangePointer ((volatile PVOID_PTR)&cached_path, NULL, NULL);
-
-	if (_r_obj_isstringempty (current_path) || !_r_fs_isexists (&current_path->sr))
+	if (_r_obj_isstringempty (cached_path) || !_r_fs_isexists (&cached_path->sr))
 	{
 		status = _r_reg_openkey (&hkey, HKEY_CURRENT_USER, L"AppEvents\\Schemes\\Apps\\.Default\\" NOTIFY_SOUND_NAME L"\\.Default", 0, KEY_READ);
 
@@ -423,18 +424,13 @@ VOID _app_notify_playsound ()
 			status = _r_reg_querystring (hkey, NULL, &path, NULL);
 
 			if (NT_SUCCESS (status))
-			{
-				current_path = (PR_STRING)_InterlockedCompareExchangePointer ((volatile PVOID_PTR)&cached_path, path, current_path);
-
-				if (current_path)
-					_r_obj_dereference (path);
-			}
+				_r_obj_movereference ((PVOID_PTR)&cached_path, path);
 
 			NtClose (hkey);
 		}
 	}
 
-	if (_r_obj_isstringempty (current_path) || !_r_fs_isexists (&current_path->sr) || !PlaySoundW (current_path->buffer, NULL, flags | SND_FILENAME))
+	if (_r_obj_isstringempty (cached_path) || !_r_fs_isexists (&cached_path->sr) || !PlaySoundW (cached_path->buffer, NULL, flags | SND_FILENAME))
 		PlaySoundW (NOTIFY_SOUND_NAME, NULL, flags);
 }
 
@@ -1360,10 +1356,13 @@ INT_PTR CALLBACK NotificationProc (
 					if (!ptr_app)
 						break;
 
-					context = _app_editor_createwindow (_r_app_gethwnd (), ptr_app, 1, FALSE);
+					context = _app_editor_createwindow (_r_app_gethwnd (), ptr_app, 1, FALSE, SIZE_MAX);
 
 					if (context)
+					{
+						_app_profile_save (_r_app_gethwnd ());
 						_app_editor_deletewindow (context);
+					}
 
 					_app_notify_freeobject (hwnd, ptr_app);
 
@@ -1432,7 +1431,7 @@ INT_PTR CALLBACK NotificationProc (
 
 					_app_ruleenable (ptr_rule, TRUE, TRUE);
 
-					context = _app_editor_createwindow (_r_app_gethwnd (), ptr_rule, 0, TRUE);
+					context = _app_editor_createwindow (_r_app_gethwnd (), ptr_rule, 0, TRUE, SIZE_MAX);
 
 					if (context)
 					{

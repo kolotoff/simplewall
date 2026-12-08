@@ -135,19 +135,14 @@ VOID _app_getfileicon (
 	_Inout_ PITEM_APP_INFO ptr_app_info
 );
 
-VOID _app_getfilesignatureinfo (
+_Ret_maybenull_
+PR_STRING _app_getfilesignatureinfo (
 	_Inout_ PITEM_APP_INFO ptr_app_info,
 	_In_ HANDLE hfile
 );
 
 VOID _app_getfileversioninfo (
 	_Inout_ PITEM_APP_INFO ptr_app_info
-);
-
-_Ret_maybenull_
-PR_STRING _app_getfilehashinfo (
-	_In_ HANDLE hfile,
-	_In_ ULONG app_hash
 );
 
 ULONG _app_addcolor (
@@ -196,10 +191,14 @@ PR_STRING _app_resolveaddress_interlocked (
 	_In_ BOOLEAN is_resolutionenabled
 );
 
-VOID _app_fileloggingenable ();
+VOID _app_fileloggingenable (
+	_In_ HWND hwnd
+);
 
-VOID NTAPI _app_timercallback (
-	_In_opt_ PVOID context
+VOID _app_filemonitor_stop ();
+
+VOID _app_filemonitor_update (
+	_In_ HWND hwnd
 );
 
 VOID _app_getfileinformation (
@@ -231,6 +230,6 @@ VOID NTAPI _app_queue_resolveinformation (
 BOOLEAN _app_wufixenabled ();
 
 VOID _app_wufixenable (
-	_In_ HWND hwnd,
+	_In_opt_ HWND hwnd,
 	_In_ BOOLEAN is_install
 );

@@ -49,11 +49,6 @@ PR_STRING _wfp_getlayername (
 	_In_ LPCGUID layer_guid
 );
 
-BOOLEAN _wfp_initialize (
-	_In_opt_ HWND hwnd,
-	_In_ HANDLE engine_handle
-);
-
 BOOLEAN _wfp_uninitialize (
 	_In_ HANDLE engine_handle,
 	_In_ BOOLEAN is_full
@@ -64,8 +59,10 @@ BOOLEAN _wfp_enablefilters (
 	_In_ HANDLE engine_handle
 );
 
-BOOLEAN _wfp_installfilters (
-	_In_ HANDLE engine_handle
+BOOLEAN _wfp_disablefilters (
+	_In_opt_ HWND hwnd,
+	_In_ HANDLE engine_handle,
+	_In_ BOOLEAN is_change_windows_firewall
 );
 
 BOOLEAN _wfp_transact_start (
@@ -124,6 +121,12 @@ BOOLEAN _wfp_createappfilters (
 	_In_ LPCWSTR file_name,
 	_In_ ULONG line,
 	_In_ BOOLEAN is_intransact
+);
+
+BOOLEAN _wfp_removeappfilters (
+	_In_ HANDLE engine_handle,
+	_In_ PITEM_APP app,
+	_In_ PR_LIST rules
 );
 
 _Success_ (return == ERROR_SUCCESS)

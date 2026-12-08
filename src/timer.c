@@ -50,7 +50,7 @@ BOOLEAN _app_istimerset (
 	BOOLEAN is_set;
 
 	_r_queuedlock_acquireshared (&timer_lock);
-	is_set = ptr_app->htimer && IsThreadpoolTimerSet (ptr_app->htimer);
+	is_set = ptr_app->htimer && ptr_app->timer > 0;
 	_r_queuedlock_releaseshared (&timer_lock);
 
 	return is_set;
@@ -105,26 +105,44 @@ VOID _app_timer_set (
 		_app_listview_updateitemby_param (hwnd, ptr_app->app_hash, TRUE);
 }
 
-VOID _app_timer_reset (
+BOOLEAN _app_timer_reset (
 	_In_opt_ HWND hwnd,
 	_Inout_ PITEM_APP ptr_app,
 	_In_ BOOLEAN is_destroyfilters
 )
 {
+	LARGE_INTEGER retry_interval;
+	BOOLEAN is_success;
+
 	_r_queuedlock_acquireexclusive (&timer_lock);
 
 	ptr_app->is_enabled = FALSE;
-	ptr_app->is_haveerrors = FALSE;
-	ptr_app->timer = 0;
-	_app_timer_close (ptr_app);
 
 	_r_queuedlock_releaseexclusive (&timer_lock);
 
-	if (is_destroyfilters && _wfp_isfiltersinstalled ())
-		_wfp_destroyfilters_array (_wfp_getenginehandle (), ptr_app->guids, DBG_ARG);
+	is_success = !is_destroyfilters || _wfp_destroyfilters_array (_wfp_getenginehandle (), ptr_app->guids, DBG_ARG);
+
+	_r_queuedlock_acquireexclusive (&timer_lock);
+
+	ptr_app->is_haveerrors = !is_success;
+
+	if (is_success)
+	{
+		ptr_app->timer = 0;
+		_app_timer_close (ptr_app);
+	}
+	else if (ptr_app->htimer)
+	{
+		ptr_app->timer = _r_unixtime_now ();
+		TpSetTimer (ptr_app->htimer, _r_calc_millisecondstolargeinteger (&retry_interval, 5000), 0, 0);
+	}
+
+	_r_queuedlock_releaseexclusive (&timer_lock);
 
 	if (hwnd)
 		_app_listview_updateitemby_param (hwnd, ptr_app->app_hash, TRUE);
+
+	return is_success;
 }
 
 VOID _app_timer_remove (
@@ -147,7 +165,7 @@ VOID NTAPI _app_timer_callback (
 	hwnd = _r_app_gethwnd ();
 
 	if (hwnd)
-		PostMessageW (hwnd, WM_APP_TIMER_EXPIRED, PtrToUlong (context), (LPARAM)timer);
+		SendNotifyMessageW (hwnd, WM_APP_TIMER_EXPIRED, PtrToUlong (context), (LPARAM)timer);
 }
 
 VOID _app_timer_expire (
@@ -167,19 +185,9 @@ VOID _app_timer_expire (
 	if (!ptr_app)
 		return;
 
-	_r_queuedlock_acquireexclusive (&timer_lock);
-
+	_r_queuedlock_acquireshared (&timer_lock);
 	is_expired = ptr_app->htimer == timer && ptr_app->timer > 0 && ptr_app->timer <= _r_unixtime_now ();
-
-	if (is_expired)
-	{
-		ptr_app->is_enabled = FALSE;
-		ptr_app->is_haveerrors = FALSE;
-		ptr_app->timer = 0;
-		_app_timer_close (ptr_app);
-	}
-
-	_r_queuedlock_releaseexclusive (&timer_lock);
+	_r_queuedlock_releaseshared (&timer_lock);
 
 	if (!is_expired)
 	{
@@ -187,10 +195,12 @@ VOID _app_timer_expire (
 		return;
 	}
 
-	if (_wfp_isfiltersinstalled ())
-		_wfp_destroyfilters_array (_wfp_getenginehandle (), ptr_app->guids, DBG_ARG);
+	if (!_app_timer_reset (hwnd, ptr_app, TRUE))
+	{
+		_r_obj_dereference (ptr_app);
+		return;
+	}
 
-	_app_listview_updateitemby_param (hwnd, app_hash, TRUE);
 	_app_listview_updateby_id (hwnd, ptr_app->type, PR_UPDATE_TYPE | PR_UPDATE_FORCE);
 
 	_app_profile_save (hwnd);

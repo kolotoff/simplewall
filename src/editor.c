@@ -8,7 +8,8 @@ PEDITOR_CONTEXT _app_editor_createwindow (
 	_In_opt_ HWND hwnd,
 	_In_ PVOID lparam,
 	_In_ INT page_id,
-	_In_ BOOLEAN is_settorules
+	_In_ BOOLEAN is_settorules,
+	_In_ ULONG_PTR rule_idx
 )
 {
 	PEDITOR_CONTEXT context;
@@ -26,8 +27,9 @@ PEDITOR_CONTEXT _app_editor_createwindow (
 
 	context->page_id = page_id;
 	context->is_settorules = is_settorules;
+	context->rule_idx = rule_idx;
 
-	if (_r_wnd_createmodalwindow (_r_sys_getimagebase (), MAKEINTRESOURCE (IDD_EDITOR), hwnd, &EditorProc, context))
+	if (_r_wnd_createmodalwindow (_r_sys_getimagebase (), MAKEINTRESOURCE (IDD_EDITOR), hwnd, &EditorProc, context) == IDOK)
 		return context;
 
 	_app_editor_deletewindow (context);
@@ -365,7 +367,7 @@ INT_PTR CALLBACK EditorRuleProc (
 					while (remaining_part.length != 0)
 					{
 						_r_str_splitatchar (&remaining_part, DIVIDER_RULE[0], &first_part, &remaining_part);
-						if (!_app_parserulestring (&first_part, &address))
+						if (first_part.length == 0 || !_app_parserulestring (&first_part, &address))
 						{
 							_r_edit_showballoontip (hwnd, IDC_RULE_ID, 0, NULL, _r_locale_getstring (IDS_STATUS_SYNTAX_ERROR));
 							_r_ctrl_enable (hwnd, IDC_SAVE, FALSE);
@@ -642,13 +644,18 @@ INT_PTR CALLBACK EditorPagesProc (
 
 				while (_r_obj_enumhashtablepointer (apps_table, (PVOID_PTR)&ptr_app, NULL, &enum_key))
 				{
-					// check for services
-					is_enabled = ((_r_obj_findhashtable (context->ptr_rule->apps, ptr_app->app_hash)) || (context->ptr_rule->is_forservice && _app_issystemhash (ptr_app->app_hash)));
+					PITEM_LISTVIEW_CONTEXT row = (PITEM_LISTVIEW_CONTEXT)_app_listview_createcontext (ptr_app->app_hash);
+
+					is_enabled = _r_obj_findhashtable (context->ptr_rule->apps, ptr_app->app_hash) != NULL ||
+						((context->ptr_rule->is_fordriver || context->ptr_rule->is_forservice) && _app_issystemhash (ptr_app->app_hash));
+					row->initial_checked = is_enabled;
 
 					_app_listview_lock (hwnd, IDC_RULE_APPS_ID);
 
-					_r_listview_additem (hwnd, IDC_RULE_APPS_ID, 0, LPSTR_TEXTCALLBACK, I_IMAGECALLBACK, I_GROUPIDCALLBACK, _app_listview_createcontext (ptr_app->app_hash));
-					_r_listview_setitemcheck (hwnd, IDC_RULE_APPS_ID, 0, is_enabled);
+					if (_r_listview_additem (hwnd, IDC_RULE_APPS_ID, 0, LPSTR_TEXTCALLBACK, I_IMAGECALLBACK, I_GROUPIDCALLBACK, (LPARAM)row) == INT_ERROR)
+						_app_listview_destroycontext (row);
+					else
+						_r_listview_setitemcheck (hwnd, IDC_RULE_APPS_ID, 0, is_enabled);
 
 					_app_listview_unlock (hwnd, IDC_RULE_APPS_ID);
 				}
@@ -745,7 +752,14 @@ INT_PTR CALLBACK EditorPagesProc (
 
 			// app hash
 			if (GetDlgItem (hwnd, IDC_APP_HASH_ID))
-				_r_ctrl_setstring (hwnd, IDC_APP_HASH_ID, _r_obj_getstringordefault (context->ptr_app->hash, L"<empty>"));
+			{
+				string = NULL;
+				_app_getappinfo (context->ptr_app, INFO_HASH, &string, sizeof (string));
+				_r_ctrl_setstring (hwnd, IDC_APP_HASH_ID, _r_obj_getstringordefault (string, L"<empty>"));
+
+				if (string)
+					_r_obj_dereference (string);
+			}
 
 			// app rules
 			if (GetDlgItem (hwnd, IDC_APP_RULES_ID))
@@ -778,8 +792,12 @@ INT_PTR CALLBACK EditorPagesProc (
 
 					is_enabled = is_forservices || _r_obj_findhashtable (ptr_rule->apps, context->ptr_app->app_hash);
 
-					_r_listview_additem (hwnd, IDC_APP_RULES_ID, 0, LPSTR_TEXTCALLBACK, I_IMAGECALLBACK, I_GROUPIDCALLBACK, _app_listview_createcontext ((ULONG)i));
-					_r_listview_setitemcheck (hwnd, IDC_APP_RULES_ID, 0, is_enabled);
+					PITEM_LISTVIEW_CONTEXT row = (PITEM_LISTVIEW_CONTEXT)_app_listview_createcontext (i);
+					row->initial_checked = is_enabled;
+					if (_r_listview_additem (hwnd, IDC_APP_RULES_ID, 0, LPSTR_TEXTCALLBACK, I_IMAGECALLBACK, I_GROUPIDCALLBACK, (LPARAM)row) == INT_ERROR)
+						_app_listview_destroycontext (row);
+					else
+						_r_listview_setitemcheck (hwnd, IDC_APP_RULES_ID, 0, is_enabled);
 				}
 
 				_app_listview_unlock (hwnd, IDC_APP_RULES_ID);
@@ -1322,7 +1340,7 @@ INT_PTR CALLBACK EditorPagesProc (
 
 				case IDC_APP_HASH_RECHECK_ID:
 				{
-					PR_STRING string;
+					PR_STRING string = NULL;
 					HANDLE hfile;
 					NTSTATUS status;
 
@@ -1338,11 +1356,21 @@ INT_PTR CALLBACK EditorPagesProc (
 
 					if (NT_SUCCESS (status))
 					{
-						string = _app_getfilehashinfo (hfile, context->ptr_app->app_hash);
-
-						_r_ctrl_setstring (hwnd, IDC_APP_HASH_ID, _r_obj_getstringordefault (string, L"<empty>"));
-
+						status = _r_crypt_getfilehash (&string, BCRYPT_SHA256_ALGORITHM, NULL, hfile);
 						NtClose (hfile);
+
+						if (NT_SUCCESS (status) && string)
+						{
+							_app_setappinfo (context->ptr_app, INFO_HASH, _r_obj_reference (string));
+							_r_ctrl_setstring (hwnd, IDC_APP_HASH_ID, string->buffer);
+						}
+						else if (!NT_SUCCESS (status))
+						{
+							_r_show_errormessage (hwnd, _r_locale_getstring (IDS_STATUS_ERROR), context->ptr_app->real_path->buffer, status, ET_NATIVE);
+						}
+
+						if (string)
+							_r_obj_dereference (string);
 					}
 					else
 					{
@@ -1437,6 +1465,34 @@ INT_PTR CALLBACK EditorPagesProc (
 	return FALSE;
 }
 
+static BOOLEAN _app_editor_iscurrent (
+	_In_ PEDITOR_CONTEXT context
+)
+{
+	PVOID current, original;
+	BOOLEAN is_current;
+
+	if (context->is_settorules)
+	{
+		if (context->rule_idx == SIZE_MAX)
+			return TRUE;
+
+		original = context->ptr_rule;
+		current = _app_getrulebyid (context->rule_idx);
+	}
+	else
+	{
+		original = context->ptr_app;
+		current = _app_getappitem (context->ptr_app->app_hash);
+	}
+
+	is_current = current == original;
+	if (current)
+		_r_obj_dereference (current);
+
+	return is_current;
+}
+
 INT_PTR CALLBACK EditorProc (
 	_In_ HWND hwnd,
 	_In_ UINT msg,
@@ -1472,7 +1528,8 @@ INT_PTR CALLBACK EditorProc (
 				// set state
 				_r_ctrl_setstring (hwnd, IDC_ENABLE_CHK, _r_locale_getstring (IDS_ENABLE_CHK));
 
-				_r_button_setcheck (hwnd, IDC_ENABLE_CHK, !!(context->ptr_rule->is_enabled));
+				context->initial_enabled = !!context->ptr_rule->is_enabled;
+				_r_button_setcheck (hwnd, IDC_ENABLE_CHK, context->initial_enabled);
 			}
 			else
 			{
@@ -1489,7 +1546,8 @@ INT_PTR CALLBACK EditorProc (
 				// show state
 				_r_ctrl_setstring (hwnd, IDC_ENABLE_CHK, _r_locale_getstring (IDS_ENABLE_APP_CHK));
 
-				_r_button_setcheck (hwnd, IDC_ENABLE_CHK, !!(context->ptr_app->is_enabled));
+				context->initial_enabled = !!context->ptr_app->is_enabled;
+				_r_button_setcheck (hwnd, IDC_ENABLE_CHK, context->initial_enabled);
 			}
 
 			// initialize layout
@@ -1655,18 +1713,28 @@ INT_PTR CALLBACK EditorProc (
 					HWND hmain, hpage_apps, hpage_general, hpage_rule;
 					PR_LIST rules = NULL;
 					PR_LIST changed_rules = NULL;
+					PITEM_LISTVIEW_CONTEXT row;
 					PITEM_RULE ptr_rule;
 					PR_STRING string;
 					WCHAR buffer[0x80];
 					ULONG_PTR rule_idx;
 					ULONG app_hash;
 					INT item_id, listview_id;
+					BOOLEAN is_checked, is_enabled;
 
 					context = _app_editor_getcontext (hwnd);
 
 					if (!context)
 						break;
 
+					if (!_app_editor_iscurrent (context))
+					{
+						_r_show_message (hwnd, MB_OK | MB_ICONWARNING, NULL, _r_locale_getstring (IDS_EDITOR_STALE));
+						EndDialog (hwnd, 0);
+						return TRUE;
+					}
+
+					is_enabled = _r_button_ischecked (hwnd, IDC_ENABLE_CHK);
 					hpage_general = (HWND)_r_tab_getitemlparam (hwnd, IDC_TAB, 0);
 					hpage_rule = (HWND)_r_tab_getitemlparam (hwnd, IDC_TAB, 1);
 
@@ -1676,6 +1744,20 @@ INT_PTR CALLBACK EditorProc (
 
 						if (!hpage_general || !_r_ctrl_getstringlength (hpage_general, IDC_RULE_NAME_ID))
 							return FALSE;
+
+						if (context->ptr_rule->type == DATA_RULE_USER)
+						{
+							for (INT i = 0; i < _r_listview_getitemcount (hpage_apps, IDC_RULE_APPS_ID); i++)
+							{
+								app_hash = (ULONG)_app_listview_getitemcontext (hpage_apps, IDC_RULE_APPS_ID, i);
+								if (_r_listview_isitemchecked (hpage_apps, IDC_RULE_APPS_ID, i) && !_app_isappfound (app_hash))
+								{
+									_r_show_message (hwnd, MB_OK | MB_ICONWARNING, NULL, _r_locale_getstring (IDS_EDITOR_STALE));
+									EndDialog (hwnd, 0);
+									return TRUE;
+								}
+							}
+						}
 
 						context->ptr_rule->is_haveerrors = FALSE; // reset errors
 
@@ -1744,28 +1826,28 @@ INT_PTR CALLBACK EditorProc (
 								context->ptr_rule->weight = (context->ptr_rule->action == FWP_ACTION_BLOCK) ? FWW_RULE_USER_BLOCK : FWW_RULE_USER;
 						}
 
-						// save rule apps
 						if (context->ptr_rule->type == DATA_RULE_USER)
 						{
-							_r_obj_clearhashtable (context->ptr_rule->apps);
-
 							for (INT i = 0; i < _r_listview_getitemcount (hpage_apps, IDC_RULE_APPS_ID); i++)
 							{
-								if (!_r_listview_isitemchecked (hpage_apps, IDC_RULE_APPS_ID, i))
+								row = (PITEM_LISTVIEW_CONTEXT)_r_listview_getitemlparam (hpage_apps, IDC_RULE_APPS_ID, i);
+								is_checked = _r_listview_isitemchecked (hpage_apps, IDC_RULE_APPS_ID, i);
+								if (!row || is_checked == row->initial_checked)
 									continue;
 
-								app_hash = (ULONG)_app_listview_getitemcontext (hpage_apps, IDC_RULE_APPS_ID, i);
-
+								app_hash = (ULONG)row->id_code;
 								if ((context->ptr_rule->is_fordriver || context->ptr_rule->is_forservice) && _app_issystemhash (app_hash))
 									continue;
 
-								if (_app_isappfound (app_hash))
+								if (is_checked)
 									_r_obj_addhashtableitem (context->ptr_rule->apps, app_hash, NULL);
+								else
+									_r_obj_removehashtableitem (context->ptr_rule->apps, app_hash);
 							}
 						}
 
-						// enable rule
-						_app_ruleenable (context->ptr_rule, _r_button_ischecked (hwnd, IDC_ENABLE_CHK), TRUE);
+						if (is_enabled != context->initial_enabled)
+							_app_ruleenable (context->ptr_rule, is_enabled, TRUE);
 
 						rules = _r_obj_createlist (1, NULL);
 
@@ -1774,7 +1856,13 @@ INT_PTR CALLBACK EditorProc (
 					else
 					{
 						context->ptr_app->is_haveerrors = FALSE; // reset errors
-						context->ptr_app->is_enabled = _r_button_ischecked (hwnd, IDC_ENABLE_CHK);
+						if (is_enabled != context->initial_enabled)
+						{
+							if (_app_istimerset (context->ptr_app))
+								_app_timer_reset (NULL, context->ptr_app, !is_enabled);
+
+							context->ptr_app->is_enabled = is_enabled;
+						}
 
 						rules = _r_obj_createlist (1, NULL);
 
@@ -1794,14 +1882,19 @@ INT_PTR CALLBACK EditorProc (
 							changed_rules = _r_obj_createlist (0x10, &_r_obj_dereference);
 							for (INT i = 0; i < _r_listview_getitemcount (hpage_rule, IDC_APP_RULES_ID); i++)
 							{
-								rule_idx = _app_listview_getitemcontext (hpage_rule, IDC_APP_RULES_ID, i);
+								row = (PITEM_LISTVIEW_CONTEXT)_r_listview_getitemlparam (hpage_rule, IDC_APP_RULES_ID, i);
+								is_checked = _r_listview_isitemchecked (hpage_rule, IDC_APP_RULES_ID, i);
+								if (!row || is_checked == row->initial_checked)
+									continue;
+
+								rule_idx = row->id_code;
 								ptr_rule = _app_getrulebyid (rule_idx);
 								if (!ptr_rule)
 									continue;
 
 								listview_id = _app_listview_getbytype (ptr_rule->type);
 								item_id = listview_id ? _app_listview_finditem (hmain, listview_id, rule_idx) : INT_ERROR;
-								if (_app_setruletoapp (hmain, ptr_rule, item_id, context->ptr_app, _r_listview_isitemchecked (hpage_rule, IDC_APP_RULES_ID, i)))
+								if (_app_setruletoapp (hmain, ptr_rule, item_id, context->ptr_app, is_checked))
 									_r_obj_addlistitem (changed_rules, ptr_rule, NULL);
 								else
 									_r_obj_dereference (ptr_rule);
@@ -1835,7 +1928,7 @@ INT_PTR CALLBACK EditorProc (
 						_r_obj_dereference (rules);
 					}
 
-					EndDialog (hwnd, 1);
+					EndDialog (hwnd, IDOK);
 
 					break;
 				}

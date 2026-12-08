@@ -89,7 +89,7 @@ static VOID udp_account (
 {
 	UDP_ENTRY *best = NULL, *entry;
 	INT candidate, score = 0;
-	BOOLEAN is_ambiguous = FALSE;
+	BOOLEAN is_ambiguous = FALSE, are_matches_current = FALSE;
 
 	AcquireSRWLockExclusive (&stats->lock);
 
@@ -102,15 +102,25 @@ static VOID udp_account (
 			best = entry;
 			score = candidate;
 			is_ambiguous = FALSE;
+			are_matches_current = (entry->epoch == stats->epoch);
 		}
 		else if (candidate && candidate == score)
 		{
 			is_ambiguous = TRUE;
+			are_matches_current &= (entry->epoch == stats->epoch);
 		}
 	}
 
 	if (best && !is_ambiguous)
 	{
+		if (best->error_code == ERROR_INVALID_DATA)
+		{
+			// Restart measurement after a shared bind becomes unambiguous.
+			best->received = 0;
+			best->sent = 0;
+			best->error_code = ERROR_SUCCESS;
+		}
+
 		if (error_code != ERROR_SUCCESS)
 			best->error_code = error_code;
 
@@ -125,12 +135,12 @@ static VOID udp_account (
 			best->sent += size;
 		}
 	}
-	else if (is_ambiguous)
+	else if (is_ambiguous && are_matches_current)
 	{
-		// never silently attribute an event to one of several equally good rows
+		// During refresh a socket may still be present from the preceding snapshot.
 		for (entry = stats->buckets[udp_bucket (pid, port)]; entry; entry = entry->next)
 		{
-			if (udp_match (entry, pid, port, af, address, scope_id, timestamp) == score)
+			if (entry->error_code == ERROR_SUCCESS && udp_match (entry, pid, port, af, address, scope_id, timestamp) == score)
 				entry->error_code = ERROR_INVALID_DATA;
 		}
 	}
@@ -697,6 +707,7 @@ VOID udp_stats_read (
 	for (entry = stats->buckets[bucket]; entry; entry = entry->next)
 	{
 		if (entry->endpoint.pid == endpoint->pid && entry->endpoint.port == endpoint->port && entry->endpoint.af == endpoint->af &&
+			entry->endpoint.created == endpoint->created &&
 			entry->endpoint.scope_id == endpoint->scope_id && RtlEqualMemory (entry->endpoint.address, endpoint->address, endpoint->af == AF_INET ? 4 : 16))
 		{
 			break;
@@ -722,7 +733,7 @@ VOID udp_stats_read (
 		stats->count += 1;
 	}
 
-	if (!entry->since || entry->endpoint.created != endpoint->created)
+	if (!entry->since)
 	{
 		entry->endpoint = *endpoint;
 		entry->since = _r_sys_gettimestamp (&li)->QuadPart;

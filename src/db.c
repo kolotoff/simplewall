@@ -233,7 +233,7 @@ VOID _app_db_parse_app (
 
 	if (!_r_obj_isstringempty2 (path))
 	{
-		ptr_app = _app_addapplication (NULL, DATA_UNKNOWN, path, NULL, NULL);
+		ptr_app = _app_addapplication (NULL, _r_xml_getattribute_boolean (&db_info->xml_library, L"is_service") ? DATA_APP_SERVICE : DATA_UNKNOWN, path, NULL, NULL);
 
 		if (ptr_app)
 		{
@@ -1083,7 +1083,7 @@ VOID _app_db_save_app (
 )
 {
 	PITEM_APP ptr_app = NULL;
-	PR_STRING expanded_path;
+	PR_STRING expanded_path, hash;
 	ULONG_PTR enum_key = 0;
 	BOOLEAN is_keepunusedapps;
 
@@ -1121,14 +1121,22 @@ VOID _app_db_save_app (
 			_r_xml_setattribute (&db_info->xml_library, L"path", ptr_app->original_path->buffer);
 		}
 
-		if (!_r_obj_isstringempty (ptr_app->hash) && _r_config_getboolean (L"IsHashesEnabled", FALSE, NULL))
-			_r_xml_setattribute (&db_info->xml_library, L"hash", ptr_app->hash->buffer);
+		if (_r_config_getboolean (L"IsHashesEnabled", FALSE, NULL) && _app_getappinfo (ptr_app, INFO_HASH, &hash, sizeof (hash)))
+		{
+			if (!_r_obj_isstringempty2 (hash))
+				_r_xml_setattribute (&db_info->xml_library, L"hash", hash->buffer);
+
+			_r_obj_dereference (hash);
+		}
 
 		if (!_r_obj_isstringempty (ptr_app->comment))
 			_r_xml_setattribute (&db_info->xml_library, L"comment", ptr_app->comment->buffer);
 
 		if (ptr_app->timestamp)
 			_r_xml_setattribute_long64 (&db_info->xml_library, L"timestamp", ptr_app->timestamp);
+
+		if (ptr_app->type == DATA_APP_SERVICE)
+			_r_xml_setattribute_boolean (&db_info->xml_library, L"is_service", TRUE);
 
 		// set timer (if presented)
 		if (ptr_app->timer)

@@ -85,28 +85,24 @@ CleanupExit:
 	_r_xml_destroylibrary (&xml_library);
 }
 
-VOID _app_package_getpackagebyname (
+static VOID _app_package_getpackagebyname (
 	_In_ HANDLE hroot,
-	_In_ LPCWSTR path,
 	_In_ PR_STRING key_name
 )
 {
 	PR_STRING display_name = NULL, package_sid_string = NULL, real_path = NULL;
 	PR_BYTE package_sid = NULL;
 	PITEM_APP ptr_app;
-	WCHAR buffer[0x100];
 	HANDLE hsubkey = NULL;
 	LONG64 timestamp;
 	ULONG app_hash;
 	NTSTATUS status;
 
-	_r_str_printf (buffer, RTL_NUMBER_OF (buffer), L"%s\\%s", path, key_name->buffer);
-
-	status = _r_reg_openkey (&hsubkey, hroot, buffer, 0, KEY_READ);
+	status = _r_reg_openkey (&hsubkey, hroot, key_name->buffer, 0, KEY_READ);
 
 	if (!NT_SUCCESS (status))
 	{
-		_r_log (LOG_LEVEL_ERROR, NULL, TEXT (__FUNCTION__), buffer, status);
+		_r_log (LOG_LEVEL_ERROR, NULL, TEXT (__FUNCTION__), key_name->buffer, status);
 
 		goto CleanupExit;
 	}
@@ -114,6 +110,10 @@ VOID _app_package_getpackagebyname (
 	status = _r_reg_querybinary (hsubkey, L"PackageSid", &package_sid);
 
 	if (!NT_SUCCESS (status))
+		goto CleanupExit;
+
+	if (package_sid->length < FIELD_OFFSET (SID, SubAuthority) ||
+		package_sid->length < GetSidLengthRequired (((SID*)package_sid->buffer)->SubAuthorityCount))
 		goto CleanupExit;
 
 	status = _r_str_fromsid (&package_sid_string, (PSID)(package_sid->buffer));
@@ -128,7 +128,7 @@ VOID _app_package_getpackagebyname (
 		goto CleanupExit;
 
 	// parse package information
-	if (!_app_uwp_getpackageinfo (key_name, &display_name, &real_path))
+	if (!_app_uwp_getpackageinfo (key_name, FALSE, &display_name, &real_path))
 		goto CleanupExit;
 
 	if (real_path)
@@ -142,8 +142,6 @@ VOID _app_package_getpackagebyname (
 
 		if (NT_SUCCESS (status))
 			_app_setappinfo (ptr_app, INFO_TIMESTAMP, &timestamp);
-
-		_app_setappinfo (ptr_app, INFO_BYTES_DATA, _r_obj_reference (package_sid));
 
 		_r_obj_dereference (ptr_app);
 	}
@@ -166,16 +164,13 @@ CleanupExit:
 		NtClose (hsubkey);
 }
 
-VOID _app_package_getpackagebysid (
+static VOID _app_package_getpackagebysid (
 	_In_ HANDLE hroot,
-	_In_ LPCWSTR path,
 	_In_ PR_STRING key_name
 )
 {
 	PR_STRING display_name = NULL, moniker = NULL, real_path = NULL;
-	PR_BYTE package_sid = NULL;
 	PITEM_APP ptr_app;
-	WCHAR buffer[0x100];
 	HANDLE hsubkey = NULL;
 	LONG64 timestamp = 0;
 	ULONG app_hash;
@@ -187,21 +182,14 @@ VOID _app_package_getpackagebysid (
 	if (_app_isappfound (app_hash))
 		return;
 
-	_r_str_printf (buffer, RTL_NUMBER_OF (buffer), L"%s\\%s", path, key_name->buffer);
-
-	status = _r_reg_openkey (&hsubkey, hroot, buffer, 0, KEY_READ);
+	status = _r_reg_openkey (&hsubkey, hroot, key_name->buffer, 0, KEY_READ);
 
 	if (!NT_SUCCESS (status))
 	{
-		_r_log (LOG_LEVEL_ERROR, NULL, TEXT (__FUNCTION__), buffer, status);
+		_r_log (LOG_LEVEL_ERROR, NULL, TEXT (__FUNCTION__), key_name->buffer, status);
 
 		goto CleanupExit;
 	}
-
-	package_sid = _r_str_tosid (key_name);
-
-	if (!package_sid)
-		goto CleanupExit;
 
 	// query package moniker
 	status = _r_reg_querystring (hsubkey, L"Moniker", &moniker, NULL);
@@ -210,8 +198,8 @@ VOID _app_package_getpackagebysid (
 		goto CleanupExit;
 
 	// parse package information
-	if (!_app_uwp_getpackageinfo (moniker, &display_name, &real_path))
-		goto CleanupExit;
+	if (!_app_uwp_getpackageinfo (moniker, TRUE, &display_name, &real_path))
+		display_name = _r_obj_reference (moniker);
 
 	if (real_path)
 		_app_package_parsepath (&real_path);
@@ -225,8 +213,6 @@ VOID _app_package_getpackagebysid (
 		if (NT_SUCCESS (status))
 			_app_setappinfo (ptr_app, INFO_TIMESTAMP, &timestamp);
 
-		_app_setappinfo (ptr_app, INFO_BYTES_DATA, _r_obj_reference (package_sid));
-
 		_r_obj_dereference (ptr_app);
 	}
 
@@ -234,9 +220,6 @@ CleanupExit:
 
 	if (display_name)
 		_r_obj_dereference (display_name);
-
-	if (package_sid)
-		_r_obj_dereference (package_sid);
 
 	if (real_path)
 		_r_obj_dereference (real_path);
@@ -408,7 +391,7 @@ VOID _app_package_getpackageslist (
 			if (!NT_SUCCESS (status))
 				break;
 
-			_app_package_getpackagebyname (HKEY_CURRENT_USER, reg_byname, name);
+			_app_package_getpackagebyname (hkey, name);
 
 			_r_obj_dereference (name);
 
@@ -437,7 +420,7 @@ VOID _app_package_getpackageslist (
 			if (!NT_SUCCESS (status))
 				break;
 
-			_app_package_getpackagebysid (HKEY_CURRENT_USER, reg_bysid, name);
+			_app_package_getpackagebysid (hkey, name);
 
 			_r_obj_dereference (name);
 
@@ -455,14 +438,11 @@ static VOID _app_package_addservice (
 )
 {
 	PR_STRING converted_path, name_string, service_name, service_path;
-	PVOID service_sd = NULL;
 	R_STRINGREF dummy_filename;
-	PR_BYTE service_sid;
-	EXPLICIT_ACCESS ea;
 	PITEM_APP ptr_app;
 	HANDLE hkey;
 	LONG64 service_timestamp;
-	ULONG sd_length, service_type;
+	ULONG service_type;
 	NTSTATUS status;
 
 	if (_app_isappfound (_r_str_gethash2 (service->lpServiceName, TRUE)))
@@ -497,39 +477,23 @@ static VOID _app_package_addservice (
 		_r_obj_movereference ((PVOID_PTR)&service_path, _r_path_dospathfromnt (&service_path->sr));
 	}
 
-	status = _r_sys_getservicesid (&service_sid, service->lpServiceName);
+	service_name = _r_obj_createstring (service->lpServiceName);
+	name_string = _r_obj_createstring (service->lpDisplayName);
 
-	if (NT_SUCCESS (status))
+	ptr_app = _app_addapplication (NULL, DATA_APP_SERVICE, service_name, name_string, service_path);
+
+	if (ptr_app)
 	{
-		// WFP checks for FWP_ACTRL_MATCH_FILTER access in the self-relative descriptor.
-		_app_setexplicitaccess (&ea, NO_INHERITANCE, GRANT_ACCESS, FWP_ACTRL_MATCH_FILTER, (PSID)(service_sid->buffer));
-		status = BuildSecurityDescriptorW (NULL, NULL, 1, &ea, 0, NULL, NULL, &sd_length, &service_sd);
+		status = _r_reg_queryinfo (hkey, NULL, &service_timestamp);
 
-		if (status == ERROR_SUCCESS && service_sd)
-		{
-			service_name = _r_obj_createstring (service->lpServiceName);
-			name_string = _r_obj_createstring (service->lpDisplayName);
+		if (NT_SUCCESS (status))
+			_app_setappinfo (ptr_app, INFO_TIMESTAMP, &service_timestamp);
 
-			ptr_app = _app_addapplication (NULL, DATA_APP_SERVICE, service_name, name_string, service_path);
-
-			if (ptr_app)
-			{
-				status = _r_reg_queryinfo (hkey, NULL, &service_timestamp);
-
-				if (NT_SUCCESS (status))
-					_app_setappinfo (ptr_app, INFO_TIMESTAMP, &service_timestamp);
-
-				_app_setappinfo (ptr_app, INFO_BYTES_DATA, _r_obj_createbyte_ex ((LPCSTR)service_sd, sd_length));
-				_r_obj_dereference (ptr_app);
-			}
-
-			_r_obj_dereference (service_name);
-			_r_obj_dereference (name_string);
-			LocalFree (service_sd);
-		}
-
-		_r_obj_dereference (service_sid);
+		_r_obj_dereference (ptr_app);
 	}
+
+	_r_obj_dereference (service_name);
+	_r_obj_dereference (name_string);
 
 	if (service_path)
 		_r_obj_dereference (service_path);

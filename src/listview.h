@@ -10,7 +10,8 @@ typedef struct _ITEM_LISTVIEW_CONTEXT
 	struct
 	{
 		ULONG is_hidden : 1;
-		ULONG spare_bits : 31;
+		ULONG initial_checked : 1;
+		ULONG spare_bits : 30;
 	} DUMMYSTRUCTNAME;
 } ITEM_LISTVIEW_CONTEXT, *PITEM_LISTVIEW_CONTEXT;
 

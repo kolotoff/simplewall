@@ -36,6 +36,12 @@ BOOLEAN _app_setappinfo (
 	_In_opt_ PVOID value
 );
 
+BOOLEAN _app_compareexchangeapphash (
+	_Inout_ PITEM_APP ptr_app,
+	_In_opt_ PR_STRING expected,
+	_In_opt_ PR_STRING update
+);
+
 _Success_ (return)
 BOOLEAN _app_setappinfobyhash (
 	_In_ ULONG app_hash,
@@ -130,7 +136,7 @@ VOID _app_deleteappitem (
 	_In_ ULONG_PTR id_code
 );
 
-VOID _app_freeapplication (
+BOOLEAN _app_freeapplication (
 	_In_opt_ HWND hwnd,
 	_In_ ULONG app_hash
 );
@@ -200,13 +206,6 @@ VOID _app_ruleenable (
 	_In_ BOOLEAN is_createconfig
 );
 
-VOID _app_ruleremoveapp (
-	_In_opt_ HWND hwnd,
-	_In_ ULONG_PTR item_id,
-	_In_ PITEM_RULE ptr_rule,
-	_In_ ULONG app_hash
-);
-
 BOOLEAN _app_ruleblocklistsetchange (
 	_Inout_ PITEM_RULE ptr_rule,
 	_In_ LONG new_state
@@ -251,20 +250,6 @@ BOOLEAN _app_isrulesupportedbyos (
 
 VOID _app_profile_initialize ();
 
-NTSTATUS _app_profile_load_fromresource (
-	_Out_ PDB_INFORMATION db_info,
-	_In_ LPCWSTR resource_name
-);
-
-VOID _app_profile_load_fallback ();
-
-VOID _app_profile_load_internal (
-	_In_opt_ HWND hwnd,
-	_In_ PR_STRING path,
-	_In_ LPCWSTR resource_name,
-	_Out_ PLONG64 out_timestamp
-);
-
 NTSTATUS _app_profile_load (
 	_In_opt_ HWND hwnd,
 	_In_opt_ PR_STRING path_custom
@@ -272,6 +257,10 @@ NTSTATUS _app_profile_load (
 
 NTSTATUS _app_profile_save (
 	_In_opt_ HWND hwnd
+);
+
+NTSTATUS _app_profile_reset (
+	_In_ HWND hwnd
 );
 
 // auto rules
@@ -320,6 +309,11 @@ BOOLEAN _app_autorules_match (
 	_In_ PITEM_APP ptr_app,
 	_In_opt_ PR_STRING signature,
 	_Out_ PBOOLEAN is_allow
+);
+
+BOOLEAN _app_autorules_applydecision (
+	_In_ HWND hwnd,
+	_In_ PVOID context
 );
 
 BOOLEAN _app_autorules_applytoapp (
