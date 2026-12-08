@@ -59,14 +59,14 @@ if ($sourceHash -ne 'B94D44652C4D82CDDBEBD284C0E572EF950718B19E0B519071925254998
 
 # Replace the string-length routine in the build copy with a bounded scan.
 $source = [IO.File]::ReadAllText($routineSource)
-$lengthFunctions = [regex]::Matches($source, '(?ms)^ULONG_PTR _r_str_getlength_ex \(.*?(?=^BOOLEAN _r_str_isequal \()')
+$lengthFunctions = [regex]::Matches($source, '(?ms)^ULONG_PTR _r_str_getlength_ex \(\r?\n.*?^\}(?=\r?$)')
 if ($lengthFunctions.Count -ne 1) {
     throw 'Could not locate the public SDK string-length routine.'
 }
 
 $lengthFunction = $lengthFunctions[0]
 $replacement = [IO.File]::ReadAllText((Join-Path $compatibilityTools 'string-length.c')).TrimEnd()
-$patchedSource = $source.Substring(0, $lengthFunction.Index) + $replacement + "`r`n`r`n" +
+$patchedSource = $source.Substring(0, $lengthFunction.Index) + $replacement +
     $source.Substring($lengthFunction.Index + $lengthFunction.Length)
 
 New-Item -ItemType Directory -Force -Path $preparedSource | Out-Null

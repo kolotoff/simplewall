@@ -53,7 +53,11 @@ typedef const SID *PCSID;
 // The old SDK stops after six growth attempts, rejecting small highly
 // compressed profiles. Grow to its existing hard limit instead, checking
 // input length before narrowing and never returning a partial output buffer.
-static inline NTSTATUS sw_compat_decompress (PR_BYTE_PTR output, USHORT format, PR_BYTEREF input)
+static inline NTSTATUS sw_compat_decompress (
+	_Out_ PR_BYTE_PTR output,
+	_In_ USHORT format,
+	_In_opt_ PR_BYTEREF input
+)
 {
 	*output = NULL;
 	if (!input || !input->buffer || !input->length)
@@ -95,7 +99,10 @@ static inline NTSTATUS sw_compat_filehash (PR_STRING_PTR output, LPCWSTR algorit
 #define _r_str_environmentexpandstring(out, environment, name)                                                         \
 	_r_str_environmentexpandstring (environment, (PR_STRINGREF)(name), out)
 #define _r_str_fromguid(out, guid, upper) _r_str_fromguid ((LPGUID)(guid), upper, out)
-static inline NTSTATUS sw_compat_str_fromsid (PR_STRING_PTR output, PSID sid)
+static inline NTSTATUS sw_compat_str_fromsid (
+	_Out_ PR_STRING_PTR output,
+	_In_opt_ PSID sid
+)
 {
 	if (!sid)
 	{
@@ -122,12 +129,17 @@ static inline ULONG sw_compat_hash_z (LPCWSTR value, BOOLEAN ignorecase)
 #define _r_str_gethash sw_compat_hash_ref
 #define _r_str_gethash2 sw_compat_hash_z
 
-static inline BOOLEAN sw_compat_enum (PR_HASHTABLE table, PVOID_PTR value, PULONG hash, PULONG_PTR cursor,
-									  BOOLEAN pointer)
+static inline BOOLEAN sw_compat_enum (
+	_In_ PR_HASHTABLE table,
+	_Out_opt_ PVOID_PTR value,
+	_Out_opt_ PULONG hash,
+	_Inout_ PULONG_PTR cursor,
+	_In_ BOOLEAN enumerate_pointers
+)
 {
 	ULONG_PTR full_hash = 0;
-	BOOLEAN found = pointer ? _r_obj_enumhashtablepointer (table, value, &full_hash, cursor)
-							: _r_obj_enumhashtable (table, value, &full_hash, cursor);
+	BOOLEAN found = enumerate_pointers ? _r_obj_enumhashtablepointer (table, value, &full_hash, cursor)
+									  : _r_obj_enumhashtable (table, value, &full_hash, cursor);
 	if (found && hash)
 		*hash = (ULONG)full_hash;
 	return found;
@@ -311,19 +323,28 @@ static inline BOOLEAN sw_compat_invertboolean (LPCWSTR key, BOOLEAN fallback, LP
 	return value;
 }
 #define _r_config_invertboolean sw_compat_invertboolean
-static inline NTSTATUS sw_compat_createprocess (PCR_STRINGREF file, PCR_STRINGREF command, PCR_STRINGREF directory,
-												BOOLEAN wait)
+static inline NTSTATUS sw_compat_createprocess (
+	_In_opt_ PCR_STRINGREF file,
+	_In_opt_ PCR_STRINGREF command,
+	_In_opt_ PCR_STRINGREF directory,
+	_In_ BOOLEAN wait
+)
 {
-	PR_STRING f = file ? _r_obj_createstring2 ((PR_STRINGREF)file) : NULL;
-	PR_STRING c = command ? _r_obj_createstring2 ((PR_STRINGREF)command) : NULL;
-	PR_STRING d = directory ? _r_obj_createstring2 ((PR_STRINGREF)directory) : NULL;
-	NTSTATUS status = _r_sys_createprocess (f ? f->buffer : NULL, c ? c->buffer : NULL, d ? d->buffer : NULL, wait);
-	if (f)
-		_r_obj_dereference (f);
-	if (c)
-		_r_obj_dereference (c);
-	if (d)
-		_r_obj_dereference (d);
+	PR_STRING file_path = file ? _r_obj_createstring2 ((PR_STRINGREF)file) : NULL;
+	PR_STRING command_line = command ? _r_obj_createstring2 ((PR_STRINGREF)command) : NULL;
+	PR_STRING directory_path = directory ? _r_obj_createstring2 ((PR_STRINGREF)directory) : NULL;
+	NTSTATUS status = _r_sys_createprocess (file_path ? file_path->buffer : NULL, command_line ? command_line->buffer : NULL,
+										  directory_path ? directory_path->buffer : NULL, wait);
+
+	if (file_path)
+		_r_obj_dereference (file_path);
+
+	if (command_line)
+		_r_obj_dereference (command_line);
+
+	if (directory_path)
+		_r_obj_dereference (directory_path);
+
 	return status;
 }
 #define _r_sys_createprocess sw_compat_createprocess
@@ -383,61 +404,6 @@ static inline PLARGE_INTEGER _r_sys_gettimestamp (PLARGE_INTEGER timestamp)
 	return timestamp;
 }
 
-#define PR_FILEDIALOG_MULTISELECT 0x0008
-
-static inline HRESULT sw_compat_filedialog_show (HWND window, PR_FILE_DIALOG dialog)
-{
-	if (dialog->flags & PR_FILEDIALOG_MULTISELECT)
-	{
-		FILEOPENDIALOGOPTIONS options;
-		HRESULT status = IFileDialog_GetOptions (dialog->ifd, &options);
-		if (FAILED (status))
-			return status;
-
-		status = IFileDialog_SetOptions (dialog->ifd, options | FOS_ALLOWMULTISELECT | FOS_FORCEFILESYSTEM);
-		if (FAILED (status))
-			return status;
-	}
-
-	return _r_filedialog_show (window, dialog);
-}
-
-static inline HRESULT sw_compat_filedialog_getpath (PR_FILE_DIALOG dialog, PR_STRING_PTR path)
-{
-	*path = NULL;
-	if (!(dialog->flags & PR_FILEDIALOG_MULTISELECT))
-		return _r_filedialog_getpath (dialog, path);
-
-	// The Add app handler consumes one path from this interface.
-	IFileOpenDialog *open_dialog;
-	HRESULT status = IFileDialog_QueryInterface (dialog->ifd, &IID_IFileOpenDialog, (PVOID_PTR)&open_dialog);
-	if (FAILED (status))
-		return status;
-
-	IShellItemArray *items;
-	status = IFileOpenDialog_GetResults (open_dialog, &items);
-	IFileOpenDialog_Release (open_dialog);
-	if (FAILED (status))
-		return status;
-
-	IShellItem *item;
-	status = IShellItemArray_GetItemAt (items, 0, &item);
-	IShellItemArray_Release (items);
-	if (FAILED (status))
-		return status;
-
-	LPWSTR filename;
-	status = IShellItem_GetDisplayName (item, SIGDN_FILESYSPATH, &filename);
-	IShellItem_Release (item);
-	if (SUCCEEDED (status))
-	{
-		*path = _r_obj_createstring (filename);
-		CoTaskMemFree (filename);
-	}
-
-	return status;
-}
-
-#define _r_filedialog_show sw_compat_filedialog_show
-#define _r_filedialog_getpath sw_compat_filedialog_getpath
+// Add app consumes one path. Use the public SDK's single-selection dialog.
+#define PR_FILEDIALOG_MULTISELECT 0
 #endif

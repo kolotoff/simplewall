@@ -725,9 +725,9 @@ BOOLEAN _app_network_getpath (
 
 		if (NT_SUCCESS (status))
 		{
-			ptr_network->type = _r_sys_isprocessimmersive (hprocess) ? DATA_APP_UWP : DATA_APP_REGULAR;
+			ptr_network->type = DATA_APP_REGULAR;
 
-			if (ptr_network->type == DATA_APP_UWP)
+			if (_r_sys_isprocessimmersive (hprocess))
 			{
 				status = NtOpenProcessTokenEx (hprocess, TOKEN_QUERY, 0, &htoken);
 
@@ -737,7 +737,8 @@ BOOLEAN _app_network_getpath (
 
 					if (NT_SUCCESS (status))
 					{
-						_r_str_fromsid (&process_name, app_container->TokenAppContainer);
+						if (app_container->TokenAppContainer && NT_SUCCESS (_r_str_fromsid (&process_name, app_container->TokenAppContainer)))
+							ptr_network->type = DATA_APP_UWP;
 
 						_r_mem_free (app_container);
 					}
