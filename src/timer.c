@@ -62,19 +62,26 @@ VOID _app_timer_set (
 	_In_ LONG64 seconds
 )
 {
+	_app_timer_setdeadline (hwnd, ptr_app, _r_unixtime_now () + seconds);
+}
+
+VOID _app_timer_setdeadline (
+	_In_opt_ HWND hwnd,
+	_Inout_ PITEM_APP ptr_app,
+	_In_ LONG64 deadline
+)
+{
 	LARGE_INTEGER timestamp;
 	FILETIME file_time;
-	LONG64 current_time;
 	NTSTATUS status = STATUS_SUCCESS;
 
-	if (seconds <= 0)
+	if (deadline <= _r_unixtime_now ())
 	{
 		_app_timer_reset (hwnd, ptr_app, TRUE);
 		return;
 	}
 
-	current_time = _r_unixtime_now ();
-	_r_unixtime_to_filetime (&file_time, current_time + seconds);
+	_r_unixtime_to_filetime (&file_time, deadline);
 	_r_calc_filetime2largeinteger (&timestamp, &file_time);
 
 	_r_queuedlock_acquireexclusive (&timer_lock);
@@ -85,7 +92,7 @@ VOID _app_timer_set (
 	if (NT_SUCCESS (status))
 	{
 		ptr_app->is_enabled = TRUE;
-		ptr_app->timer = current_time + seconds;
+		ptr_app->timer = deadline;
 		TpSetTimer (ptr_app->htimer, &timestamp, 0, 0);
 	}
 
@@ -120,7 +127,7 @@ BOOLEAN _app_timer_reset (
 
 	_r_queuedlock_releaseexclusive (&timer_lock);
 
-	is_success = !is_destroyfilters || _wfp_destroyfilters_array (_wfp_getenginehandle (), ptr_app->guids, DBG_ARG);
+	is_success = !is_destroyfilters || _wfp_destroyfilters_array (_wfp_getenginehandle (), ptr_app->guids, DBG_ARG, FALSE);
 
 	_r_queuedlock_acquireexclusive (&timer_lock);
 
@@ -150,6 +157,7 @@ VOID _app_timer_remove (
 )
 {
 	_r_queuedlock_acquireexclusive (&timer_lock);
+	ptr_app->timer = 0;
 	_app_timer_close (ptr_app);
 	_r_queuedlock_releaseexclusive (&timer_lock);
 }

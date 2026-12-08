@@ -354,6 +354,9 @@ typedef struct _ITEM_APP_INFO
 
 	BOOLEAN is_loaded;
 	BOOLEAN is_loading;
+	BOOLEAN is_signature_loaded;
+	BOOLEAN is_signature_requested;
+	BOOLEAN is_hash_requested;
 } ITEM_APP_INFO, *PITEM_APP_INFO;
 
 typedef struct _ITEM_FILTER_CONFIG

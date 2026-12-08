@@ -104,7 +104,8 @@ BOOLEAN _wfp_destroyfilters_array (
 	_In_ HANDLE engine_handle,
 	_Inout_ PR_ARRAY guids,
 	_In_ LPCWSTR file_name,
-	_In_ ULONG line
+	_In_ ULONG line,
+	_In_ BOOLEAN is_locked
 );
 
 BOOLEAN _wfp_createrulefilters (
@@ -121,6 +122,12 @@ BOOLEAN _wfp_createappfilters (
 	_In_ LPCWSTR file_name,
 	_In_ ULONG line,
 	_In_ BOOLEAN is_intransact
+);
+
+BOOLEAN _wfp_updatecheckeditems (
+	_In_ HANDLE engine_handle,
+	_In_ PR_LIST items,
+	_In_ BOOLEAN is_app
 );
 
 BOOLEAN _wfp_removeappfilters (

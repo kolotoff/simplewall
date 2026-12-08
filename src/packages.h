@@ -21,9 +21,11 @@ VOID _app_package_refresh (
 );
 
 VOID _app_package_getpackageslist (
-	_In_opt_ HWND hwnd
+	_In_opt_ HWND hwnd,
+	_In_ BOOLEAN is_refresh
 );
 
 VOID _app_package_getserviceslist (
-	_In_opt_ HWND hwnd
+	_In_opt_ HWND hwnd,
+	_In_ BOOLEAN is_refresh
 );

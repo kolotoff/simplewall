@@ -1715,7 +1715,7 @@ INT_PTR CALLBACK EditorProc (
 					PR_LIST changed_rules = NULL;
 					PITEM_LISTVIEW_CONTEXT row;
 					PITEM_RULE ptr_rule;
-					PR_STRING string;
+					PR_STRING name = NULL, string;
 					WCHAR buffer[0x80];
 					ULONG_PTR rule_idx;
 					ULONG app_hash;
@@ -1759,29 +1759,32 @@ INT_PTR CALLBACK EditorProc (
 							}
 						}
 
-						context->ptr_rule->is_haveerrors = FALSE; // reset errors
-
-						// do not change read-only rules
 						if (!context->ptr_rule->is_readonly)
 						{
-							// name
-							string = _r_ctrl_getstring (hpage_general, IDC_RULE_NAME_ID);
+							name = _r_ctrl_getstring (hpage_general, IDC_RULE_NAME_ID);
 
-							if (!string)
+							if (!name)
 								return FALSE;
 
-							_r_str_trimstring2 (&string->sr, DIVIDER_TRIM DIVIDER_RULE, 0);
+							_r_str_trimstring2 (&name->sr, DIVIDER_TRIM DIVIDER_RULE, 0);
 
-							if (_r_obj_isstringempty2 (string))
+							if (_r_obj_isstringempty2 (name))
 							{
 								_r_edit_showballoontip (hpage_general, IDC_RULE_NAME_ID, 0, NULL, _r_locale_getstring (IDS_STATUS_EMPTY));
 
-								_r_obj_dereference (string);
+								_r_obj_dereference (name);
 
 								return FALSE;
 							}
+						}
 
-							_r_obj_movereference ((PVOID_PTR)&context->ptr_rule->name, string);
+						_r_queuedlock_acquireexclusive (&lock_profile);
+						_r_queuedlock_acquireexclusive (&lock_transaction);
+						context->ptr_rule->is_haveerrors = FALSE;
+
+						if (name)
+						{
+							_r_obj_movereference ((PVOID_PTR)&context->ptr_rule->name, name);
 
 							context->ptr_rule->rule_hash = _r_str_gethash (&context->ptr_rule->name->sr, TRUE); // change rule hash if it is changed
 
@@ -1849,9 +1852,14 @@ INT_PTR CALLBACK EditorProc (
 						if (is_enabled != context->initial_enabled)
 							_app_ruleenable (context->ptr_rule, is_enabled, TRUE);
 
-						rules = _r_obj_createlist (1, NULL);
+						_r_queuedlock_releaseexclusive (&lock_transaction);
+						_r_queuedlock_releaseexclusive (&lock_profile);
 
-						_r_obj_addlistitem (rules, context->ptr_rule, NULL);
+						if (context->rule_idx != SIZE_MAX)
+						{
+							rules = _r_obj_createlist (1, NULL);
+							_r_obj_addlistitem (rules, context->ptr_rule, NULL);
+						}
 					}
 					else
 					{
@@ -1874,7 +1882,9 @@ INT_PTR CALLBACK EditorProc (
 						if (string)
 							_r_str_trimstring2 (&string->sr, DIVIDER_TRIM DIVIDER_RULE, 0);
 
+						_r_queuedlock_acquireexclusive (&lock_profile);
 						_r_obj_movereference ((PVOID_PTR)&context->ptr_app->comment, string);
+						_r_queuedlock_releaseexclusive (&lock_profile);
 
 						hmain = _r_app_gethwnd ();
 						if (hpage_rule && hmain)

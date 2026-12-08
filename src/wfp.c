@@ -604,12 +604,14 @@ BOOLEAN _wfp_destroyfilters_array (
 	_In_ HANDLE engine_handle,
 	_Inout_ PR_ARRAY guids,
 	_In_ LPCWSTR file_name,
-	_In_ ULONG line
+	_In_ ULONG line,
+	_In_ BOOLEAN is_locked
 )
 {
 	BOOLEAN is_success = TRUE;
 
-	_r_queuedlock_acquireexclusive (&lock_transaction);
+	if (!is_locked)
+		_r_queuedlock_acquireexclusive (&lock_transaction);
 
 	if (!_r_obj_isempty (guids))
 	{
@@ -640,7 +642,8 @@ BOOLEAN _wfp_destroyfilters_array (
 		}
 	}
 
-	_r_queuedlock_releaseexclusive (&lock_transaction);
+	if (!is_locked)
+		_r_queuedlock_releaseexclusive (&lock_transaction);
 
 	return is_success;
 }
@@ -1745,6 +1748,37 @@ BOOLEAN _wfp_createappfilters (
 	_r_queuedlock_releaseexclusive (&lock_transaction);
 
 	return is_success;
+}
+
+// The caller holds lock_transaction while staging and committing checkbox changes.
+BOOLEAN _wfp_updatecheckeditems (
+	_In_ HANDLE engine_handle,
+	_In_ PR_LIST items,
+	_In_ BOOLEAN is_app
+)
+{
+	FWPM_PROVIDER0 *provider;
+	ULONG status, flags;
+
+	status = FwpmProviderGetByKey0 (engine_handle, &GUID_WfpProvider, &provider);
+
+	if (status == FWP_E_PROVIDER_NOT_FOUND)
+		return TRUE;
+
+	if (status != ERROR_SUCCESS)
+	{
+		_r_log (LOG_LEVEL_ERROR, &GUID_TrayIcon, L"FwpmProviderGetByKey0", NULL, status);
+		return FALSE;
+	}
+
+	flags = provider->flags;
+	FwpmFreeMemory0 ((PVOID_PTR)&provider);
+
+	if (flags & FWPM_PROVIDER_FLAG_DISABLED)
+		return TRUE;
+
+	config.is_filterstemporary = !(flags & FWPM_PROVIDER_FLAG_PERSISTENT);
+	return _wfp_replacefilters (engine_handle, is_app ? items : NULL, is_app ? NULL : items, NULL, FALSE, FALSE, DBG_ARG);
 }
 
 // The caller holds lock_transaction while changing the associated rules.

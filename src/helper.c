@@ -477,7 +477,7 @@ BOOLEAN _app_getappinfoparam2 (
 				return FALSE;
 			}
 
-			if (ptr_app_info)
+			if (ptr_app_info && !_r_config_getboolean (L"IsIconsHidden", FALSE, NULL))
 				icon_id = ptr_app_info->icon_id;
 
 			if (!icon_id)
@@ -582,6 +582,8 @@ PR_STRING _app_getappdisplayname (
 	_In_ BOOLEAN is_shortened
 )
 {
+	PR_STRING path;
+
 	if (ptr_app->app_hash == config.ntoskrnl_hash)
 	{
 		if (!_r_obj_isstringempty (ptr_app->original_path))
@@ -603,8 +605,8 @@ PR_STRING _app_getappdisplayname (
 			if (!_r_obj_isstringempty (ptr_app->display_name))
 				return _r_obj_reference (ptr_app->display_name);
 
-			if (!_r_obj_isstringempty (ptr_app->real_path))
-				return _r_obj_reference (ptr_app->real_path);
+			if (_app_getappinfo (ptr_app, INFO_PATH, &path, sizeof (path)))
+				return path;
 
 			if (!_r_obj_isstringempty (ptr_app->original_path))
 				return _r_obj_reference (ptr_app->original_path);
@@ -621,8 +623,8 @@ PR_STRING _app_getappdisplayname (
 	if ((is_shortened || _r_config_getboolean (L"ShowFilenames", TRUE, NULL)) && !_r_obj_isstringempty (ptr_app->short_name))
 		return _r_obj_reference (ptr_app->short_name);
 
-	if (!_r_obj_isstringempty (ptr_app->real_path))
-		return _r_obj_reference (ptr_app->real_path);
+	if (_app_getappinfo (ptr_app, INFO_PATH, &path, sizeof (path)))
+		return path;
 
 	return NULL;
 }
@@ -634,20 +636,13 @@ PR_STRING _app_getapppath (
 {
 	PR_STRING path = NULL, string;
 
-	if (ptr_app->type == DATA_APP_SERVICE || ptr_app->type == DATA_APP_UWP)
+	if (!_app_getappinfo (ptr_app, INFO_PATH, &path, sizeof (path)))
 	{
-		if (ptr_app->real_path)
-			_r_obj_movereference ((PVOID_PTR)&path, _r_obj_reference (ptr_app->real_path));
-
-		if (ptr_app->display_name)
-			_r_obj_movereference ((PVOID_PTR)&path, _r_obj_reference (ptr_app->display_name));
+		if (ptr_app->original_path)
+			path = _r_obj_reference (ptr_app->original_path);
+		else if (ptr_app->type == DATA_APP_SERVICE || ptr_app->type == DATA_APP_UWP)
+			path = _r_obj_referencesafe (ptr_app->display_name);
 	}
-
-	if (ptr_app->original_path)
-		_r_obj_movereference ((PVOID_PTR)&path, _r_obj_reference (ptr_app->original_path));
-
-	if (ptr_app->real_path)
-		_r_obj_movereference ((PVOID_PTR)&path, _r_obj_reference (ptr_app->real_path));
 
 	if (path && _r_config_getboolean (L"IsShortPath", TRUE, NULL))
 	{
@@ -667,7 +662,7 @@ VOID _app_getfileicon (
 {
 	LONG icon_id = 0;
 
-	if (_r_config_getboolean (L"IsIconsHidden", FALSE, NULL) || !_app_isappvalidbinary (ptr_app_info->path))
+	if (!_app_isappvalidbinary (ptr_app_info->path))
 	{
 		_app_icons_loadfromfile (NULL, ptr_app_info->type, &icon_id, NULL, TRUE);
 	}
@@ -1073,22 +1068,27 @@ CleanupExit:
 
 static VOID _app_getfilehashinfo (
 	_In_ HANDLE hfile,
-	_In_ ULONG app_hash
+	_In_ PITEM_APP_INFO ptr_app_info
 )
 {
 	PITEM_APP ptr_app;
-	PR_STRING string = NULL;
+	PR_STRING path = NULL, string = NULL;
 
-	ptr_app = _app_getappitem (app_hash);
+	ptr_app = _app_getappitem (ptr_app_info->app_hash);
 
 	if (!ptr_app)
 		return;
 
-	if (!_app_getappinfo (ptr_app, INFO_HASH, &string, sizeof (string)))
+	if (ptr_app->type == ptr_app_info->type && _app_getappinfo (ptr_app, INFO_PATH, &path, sizeof (path)) &&
+		_r_str_isequal (&path->sr, &ptr_app_info->path->sr, TRUE) &&
+		!_app_getappinfo (ptr_app, INFO_HASH, &string, sizeof (string)))
 	{
 		if (NT_SUCCESS (_r_crypt_getfilehash (&string, BCRYPT_SHA256_ALGORITHM, NULL, hfile)) && string)
-			_app_compareexchangeapphash (ptr_app, NULL, string);
+			_app_compareexchangeapphash (ptr_app, path, NULL, string);
 	}
+
+	if (path)
+		_r_obj_dereference (path);
 
 	if (string)
 		_r_obj_dereference (string);
@@ -1149,10 +1149,16 @@ BOOLEAN _app_setruletoapp (
 	if ((ptr_rule->is_fordriver || ptr_rule->is_forservice) && _app_issystemhash (ptr_app->app_hash))
 		return FALSE;
 
+	_r_queuedlock_acquireexclusive (&lock_profile);
+	_r_queuedlock_acquireexclusive (&lock_transaction);
 	is_assigned = (_r_obj_findhashtable (ptr_rule->apps, ptr_app->app_hash) != NULL);
 
 	if (is_enable == is_assigned && (!is_enable || ptr_rule->is_enabled))
+	{
+		_r_queuedlock_releaseexclusive (&lock_transaction);
+		_r_queuedlock_releaseexclusive (&lock_profile);
 		return FALSE;
+	}
 
 	if (is_enable)
 	{
@@ -1168,6 +1174,9 @@ BOOLEAN _app_setruletoapp (
 		if (_r_obj_isempty (ptr_rule->apps) && !ptr_rule->is_fordriver && !ptr_rule->is_forservice)
 			_app_ruleenable (ptr_rule, FALSE, TRUE);
 	}
+
+	_r_queuedlock_releaseexclusive (&lock_transaction);
+	_r_queuedlock_releaseexclusive (&lock_profile);
 
 	if (item_id != INT_ERROR)
 	{
@@ -1532,22 +1541,18 @@ PR_STRING _app_resolveaddress_interlocked (
 {
 	PR_STRING current_string, new_string;
 
+	if (!is_resolutionenabled)
+		return NULL;
+
 	current_string = (PR_STRING)_InterlockedCompareExchangePointer (string, NULL, NULL);
 
 	if (current_string)
 		return current_string;
 
-	if (is_resolutionenabled)
-	{
-		new_string = _app_resolveaddress (af, address);
+	new_string = _app_resolveaddress (af, address);
 
-		if (!new_string)
-			new_string = _r_obj_referenceemptystring ();
-	}
-	else
-	{
+	if (!new_string)
 		new_string = _r_obj_referenceemptystring ();
-	}
 
 	current_string = (PR_STRING)_InterlockedCompareExchangePointer (string, new_string, NULL);
 
@@ -1566,6 +1571,7 @@ PR_STRING _app_resolveaddress_interlocked (
 typedef struct _FILE_MONITOR_CHANGE
 {
 	PITEM_APP app;
+	PR_STRING path;
 	PR_STRING previous_hash;
 	PR_STRING current_hash;
 } FILE_MONITOR_CHANGE, *PFILE_MONITOR_CHANGE;
@@ -1582,6 +1588,7 @@ static VOID NTAPI _app_filemonitor_releasechange (
 	PFILE_MONITOR_CHANGE change = (PFILE_MONITOR_CHANGE)entry;
 
 	_r_obj_dereference (change->app);
+	_r_obj_dereference (change->path);
 	_r_obj_dereference (change->previous_hash);
 	_r_obj_dereference (change->current_hash);
 }
@@ -1608,10 +1615,7 @@ static VOID NTAPI _app_filemonitor_thread (
 		_r_queuedlock_acquireshared (&lock_apps);
 
 		while (_r_obj_enumhashtablepointer (apps_table, (PVOID_PTR)&ptr_app, NULL, &enum_key))
-		{
-			if (_app_isappvalidbinary (ptr_app->real_path))
-				_r_obj_addlistitem (apps, _r_obj_reference (ptr_app), NULL);
-		}
+			_r_obj_addlistitem (apps, _r_obj_reference (ptr_app), NULL);
 
 		_r_queuedlock_releaseshared (&lock_apps);
 
@@ -1627,17 +1631,26 @@ static VOID NTAPI _app_filemonitor_thread (
 			if (!_app_getappinfo (ptr_app, INFO_HASH, &change.previous_hash, sizeof (change.previous_hash)))
 				continue;
 
-			status = _r_crypt_getfilehash (&change.current_hash, BCRYPT_SHA256_ALGORITHM, &ptr_app->real_path->sr, NULL);
-			if (NT_SUCCESS (status))
+			if (_app_getappinfo (ptr_app, INFO_PATH, &change.path, sizeof (change.path)))
 			{
-				if (!_r_str_isequal (&change.previous_hash->sr, &change.current_hash->sr, TRUE))
+				if (_app_isappvalidbinary (change.path))
 				{
-					change.app = _r_obj_reference (ptr_app);
-					_r_obj_addarrayitem (changes, &change, NULL);
-					continue;
+					status = _r_crypt_getfilehash (&change.current_hash, BCRYPT_SHA256_ALGORITHM, &change.path->sr, NULL);
+
+					if (NT_SUCCESS (status))
+					{
+						if (!_r_str_isequal (&change.previous_hash->sr, &change.current_hash->sr, TRUE))
+						{
+							change.app = _r_obj_reference (ptr_app);
+							_r_obj_addarrayitem (changes, &change, NULL);
+							continue;
+						}
+
+						_r_obj_dereference (change.current_hash);
+					}
 				}
 
-				_r_obj_dereference (change.current_hash);
+				_r_obj_dereference (change.path);
 			}
 
 			_r_obj_dereference (change.previous_hash);
@@ -1683,7 +1696,7 @@ VOID _app_fileloggingenable (
 {
 	NTSTATUS status;
 
-	if (!_r_config_getboolean (L"IsEnableAppMonitor", FALSE, NULL))
+	if (!_r_config_getboolean (L"IsHashesEnabled", FALSE, NULL) || !_r_config_getboolean (L"IsEnableAppMonitor", FALSE, NULL))
 	{
 		_app_filemonitor_stop ();
 		return;
@@ -1734,12 +1747,12 @@ VOID _app_filemonitor_update (
 		change = _r_obj_getarrayitem (changes, i);
 		ptr_app = _app_getappitem (change->app->app_hash);
 
-		if (ptr_app == change->app && _app_compareexchangeapphash (ptr_app, change->previous_hash, change->current_hash))
+		if (ptr_app == change->app && _app_compareexchangeapphash (ptr_app, change->path, change->previous_hash, change->current_hash))
 		{
 			if (_app_timer_reset (hwnd, ptr_app, TRUE))
 				is_changed = TRUE;
 			else
-				_app_compareexchangeapphash (ptr_app, change->current_hash, change->previous_hash);
+				_app_compareexchangeapphash (ptr_app, change->path, change->current_hash, change->previous_hash);
 		}
 
 		if (ptr_app)
@@ -1756,22 +1769,27 @@ VOID _app_filemonitor_update (
 }
 
 VOID _app_getfileinformation (
-	_In_ PR_STRING path,
+	_In_opt_ PR_STRING path,
 	_In_ ULONG app_hash,
 	_In_ ENUM_TYPE_DATA type,
 	_In_ INT listview_id
 )
 {
 	PITEM_APP_INFO ptr_app_info;
-	BOOLEAN is_queue;
+	BOOLEAN is_queue, is_valid_path, wants_signature, wants_hash;
 
-	if (!_app_isappvalidbinary (path))
-		return;
-
+	is_valid_path = _app_isappvalidbinary (path);
 	_r_queuedlock_acquireexclusive (&lock_cache_information);
 	ptr_app_info = (PITEM_APP_INFO)_r_obj_findhashtablepointer (cache_information, app_hash);
 
-	if (!ptr_app_info)
+	if (ptr_app_info && (!is_valid_path || type != ptr_app_info->type ||
+		!_r_str_isequal (&ptr_app_info->path->sr, &path->sr, TRUE)))
+	{
+		_r_obj_removehashtableitem (cache_information, app_hash);
+		_r_obj_clearreference ((PVOID_PTR)&ptr_app_info);
+	}
+
+	if (!ptr_app_info && is_valid_path)
 	{
 		ptr_app_info = (PITEM_APP_INFO)_r_obj_allocate (sizeof (ITEM_APP_INFO), &_app_dereferenceappinfo);
 
@@ -1786,8 +1804,17 @@ VOID _app_getfileinformation (
 
 	_r_queuedlock_releaseexclusive (&lock_cache_information);
 
+	if (!ptr_app_info)
+		return;
+
+	wants_signature = _r_config_getboolean (L"IsCertificatesEnabled", TRUE, NULL);
+	wants_hash = _r_config_getboolean (L"IsHashesEnabled", FALSE, NULL);
+
 	_r_queuedlock_acquireexclusive (&file_information_lock);
-	is_queue = !ptr_app_info->is_loaded && !ptr_app_info->is_loading;
+	ptr_app_info->is_signature_requested |= wants_signature && !ptr_app_info->is_signature_loaded;
+	ptr_app_info->is_hash_requested |= wants_hash;
+	is_queue = !ptr_app_info->is_loading &&
+		(!ptr_app_info->is_loaded || ptr_app_info->is_signature_requested || ptr_app_info->is_hash_requested);
 
 	if (is_queue)
 		ptr_app_info->is_loading = TRUE;
@@ -1823,6 +1850,49 @@ VOID _app_queue_resolver (
 	_r_workqueue_queueitem (&resolver_queue, &_app_queue_resolveinformation, context);
 }
 
+VOID _app_resolveexistingrows (
+	_In_ HWND hwnd,
+	_In_ INT listview_id
+)
+{
+	PITEM_NETWORK network;
+	PITEM_LOG log;
+	ULONG row_id;
+	INT count = _r_listview_getitemcount (hwnd, listview_id);
+
+	for (INT i = 0; i < count; i++)
+	{
+		row_id = (ULONG)_app_listview_getitemcontext (hwnd, listview_id, i);
+
+		if (listview_id == IDC_NETWORK)
+		{
+			network = _app_network_getitem (row_id);
+
+			if (!network)
+				continue;
+
+			if (!_InterlockedCompareExchangePointer ((volatile PVOID_PTR)&network->local_host_str, NULL, NULL) ||
+				!_InterlockedCompareExchangePointer ((volatile PVOID_PTR)&network->remote_host_str, NULL, NULL))
+				_app_queue_resolver (hwnd, listview_id, row_id, network);
+
+			_r_obj_dereference (network);
+		}
+		else if (listview_id == IDC_LOG)
+		{
+			log = _app_getlogitem (row_id);
+
+			if (!log)
+				continue;
+
+			if (!_InterlockedCompareExchangePointer ((volatile PVOID_PTR)&log->local_host_str, NULL, NULL) ||
+				!_InterlockedCompareExchangePointer ((volatile PVOID_PTR)&log->remote_host_str, NULL, NULL))
+				_app_queue_resolver (hwnd, listview_id, row_id, log);
+
+			_r_obj_dereference (log);
+		}
+	}
+}
+
 VOID NTAPI _app_queue_fileinformation (
 	_In_ PVOID arglist
 )
@@ -1831,53 +1901,78 @@ VOID NTAPI _app_queue_fileinformation (
 	PR_STRING signature;
 	HANDLE hfile;
 	HWND hwnd;
+	BOOLEAN query_basic, query_signature, query_hash;
 	NTSTATUS status;
 
 	ptr_app_info = (PITEM_APP_INFO)arglist;
 
 	hwnd = _r_app_gethwnd ();
 
-	status = _r_fs_openfile (&hfile, &ptr_app_info->path->sr, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE | FILE_SHARE_WRITE, 0, FALSE);
-
-	if (!NT_SUCCESS (status))
+	for (;;)
 	{
-		if (status != STATUS_OBJECT_NAME_NOT_FOUND && status != STATUS_OBJECT_PATH_NOT_FOUND && status != STATUS_ACCESS_DENIED)
-			_r_log (LOG_LEVEL_ERROR, NULL, L"_r_fs_openfile", ptr_app_info->path->buffer, status);
+		_r_queuedlock_acquireexclusive (&file_information_lock);
 
-		goto CleanupExit;
+		query_basic = !ptr_app_info->is_loaded;
+		query_signature = ptr_app_info->is_signature_requested;
+		query_hash = ptr_app_info->is_hash_requested;
+		ptr_app_info->is_signature_requested = FALSE;
+		ptr_app_info->is_hash_requested = FALSE;
+
+		if (!query_basic && !query_signature && !query_hash)
+		{
+			ptr_app_info->is_loading = FALSE;
+			_r_queuedlock_releaseexclusive (&file_information_lock);
+			break;
+		}
+
+		_r_queuedlock_releaseexclusive (&file_information_lock);
+
+		status = _r_fs_openfile (&hfile, &ptr_app_info->path->sr, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE | FILE_SHARE_WRITE, 0, FALSE);
+
+		if (!NT_SUCCESS (status))
+		{
+			if (status != STATUS_OBJECT_NAME_NOT_FOUND && status != STATUS_OBJECT_PATH_NOT_FOUND && status != STATUS_ACCESS_DENIED)
+				_r_log (LOG_LEVEL_ERROR, NULL, L"_r_fs_openfile", ptr_app_info->path->buffer, status);
+
+			_r_queuedlock_acquireexclusive (&file_information_lock);
+			ptr_app_info->is_loading = FALSE;
+			_r_queuedlock_releaseexclusive (&file_information_lock);
+			break;
+		}
+
+		if (query_basic)
+		{
+			_app_getfileicon (ptr_app_info);
+			_app_getfileversioninfo (ptr_app_info);
+		}
+
+		if (query_signature)
+		{
+			signature = _app_getfilesignatureinfo (ptr_app_info, hfile);
+
+			if (signature)
+				_r_obj_dereference (signature);
+		}
+
+		if (query_hash)
+			_app_getfilehashinfo (hfile, ptr_app_info);
+
+		NtClose (hfile);
+
+		_r_queuedlock_acquireexclusive (&file_information_lock);
+		ptr_app_info->is_loaded = TRUE;
+
+		if (query_signature)
+		{
+			ptr_app_info->is_signature_loaded = TRUE;
+			ptr_app_info->is_signature_requested = FALSE;
+		}
+
+		_r_queuedlock_releaseexclusive (&file_information_lock);
+
+		if (hwnd && _r_wnd_isvisible (hwnd, FALSE) && ptr_app_info->listview_id != 0)
+			_r_listview_redraw (hwnd, ptr_app_info->listview_id);
 	}
-
-	// query app icon
-	_app_getfileicon (ptr_app_info);
-
-	// query certificate information
-	if (_r_config_getboolean (L"IsCertificatesEnabled", TRUE, NULL))
-	{
-		signature = _app_getfilesignatureinfo (ptr_app_info, hfile);
-
-		if (signature)
-			_r_obj_dereference (signature);
-	}
-
-	// query version info
-	_app_getfileversioninfo (ptr_app_info);
-
-	// query sha256 info
-	if (_r_config_getboolean (L"IsHashesEnabled", FALSE, NULL))
-		_app_getfilehashinfo (hfile, ptr_app_info->app_hash);
-
-	// redraw listview
-	if (hwnd && _r_wnd_isvisible (hwnd, FALSE) && ptr_app_info->listview_id != 0)
-		_r_listview_redraw (hwnd, ptr_app_info->listview_id);
-
-	NtClose (hfile);
-
-CleanupExit:
-
-	_r_queuedlock_acquireexclusive (&file_information_lock);
-	ptr_app_info->is_loaded = NT_SUCCESS (status);
-	ptr_app_info->is_loading = FALSE;
-	_r_queuedlock_releaseexclusive (&file_information_lock);
 
 	_r_obj_dereference (ptr_app_info);
 }
@@ -1891,7 +1986,6 @@ VOID NTAPI _app_queue_notifyinformation (
 	PITEM_CONTEXT context;
 	PITEM_LOG ptr_log;
 	HANDLE hfile;
-	ULONG attempts = 6;
 	NTSTATUS status;
 
 	context = (PITEM_CONTEXT)arglist;
@@ -1907,7 +2001,8 @@ VOID NTAPI _app_queue_notifyinformation (
 	// query signature
 	if (_r_config_getboolean (L"IsCertificatesEnabled", TRUE, NULL))
 	{
-		ptr_app_info = _app_getappinfobyhash2 (ptr_log->app_hash);
+		_app_getappinfoparam2 (ptr_log->app_hash, 0, INFO_SIGNATURE_STRING, &details.signature, sizeof (details.signature));
+		ptr_app_info = details.signature ? NULL : _app_getappinfobyhash2 (ptr_log->app_hash);
 
 		if (ptr_app_info)
 		{
@@ -1925,14 +2020,6 @@ VOID NTAPI _app_queue_notifyinformation (
 
 			_r_obj_dereference (ptr_app_info);
 		}
-	}
-
-	for (ULONG i = 0; !details.signature && i < attempts; i++)
-	{
-		if (_app_getappinfoparam2 (ptr_log->app_hash, 0, INFO_SIGNATURE_STRING, &details.signature, sizeof (PR_STRING)))
-			break;
-
-		_r_sys_sleep (250);
 	}
 
 	details.log = ptr_log;
@@ -1994,21 +2081,11 @@ VOID NTAPI _app_queue_resolveinformation (
 		}
 	}
 
-	// redraw listview
-	if (_r_wnd_isvisible (context->hwnd, FALSE))
-		_r_listview_redraw (context->hwnd, context->listview_id);
+	PostMessageW (context->hwnd, WM_APP_ADDRESS_RESOLVED, (WPARAM)context->listview_id, context->lparam);
 
 	_r_obj_dereference (context->base_address);
 
 	_r_freelist_deleteitem (&context_free_list, context);
-}
-
-BOOLEAN _app_wufixenabled ()
-{
-	if (!_r_config_getboolean (L"IsWUFixEnabled", FALSE, NULL))
-		return FALSE;
-
-	return _r_fs_isexists (&config.wusvc_path->sr);
 }
 
 static BOOLEAN _app_wufixhelper (

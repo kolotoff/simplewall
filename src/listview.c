@@ -74,34 +74,49 @@ VOID _app_listview_additems (
 {
 	PITEM_APP ptr_app = NULL;
 	PITEM_RULE ptr_rule;
+	PR_LIST apps, rules;
 	ULONG_PTR enum_key = 0;
 
-	// add apps
+	// Adding rows and restoring timers can synchronously look up apps and rules.
+	apps = _r_obj_createlist (0x10, &_r_obj_dereference);
 	_r_queuedlock_acquireshared (&lock_apps);
 
 	while (_r_obj_enumhashtablepointer (apps_table, (PVOID_PTR)&ptr_app, NULL, &enum_key))
-	{
-		_app_listview_addappitem (hwnd, ptr_app);
-
-		// install timer
-		if (ptr_app->timer > 0)
-			_app_timer_set (hwnd, ptr_app, ptr_app->timer - _r_unixtime_now ());
-	}
+		_r_obj_addlistitem (apps, _r_obj_reference (ptr_app), NULL);
 
 	_r_queuedlock_releaseshared (&lock_apps);
 
-	// add rules
+	for (ULONG_PTR i = 0; i < _r_obj_getlistsize (apps); i++)
+	{
+		ptr_app = (PITEM_APP)_r_obj_getlistitem (apps, i);
+		_app_listview_addappitem (hwnd, ptr_app);
+
+		if (ptr_app->timer > 0)
+			_app_timer_setdeadline (hwnd, ptr_app, ptr_app->timer);
+	}
+
+	_r_obj_dereference (apps);
+
+	rules = _r_obj_createlist (0x10, &_r_obj_dereference);
 	_r_queuedlock_acquireshared (&lock_rules);
 
 	for (ULONG_PTR i = 0; i < _r_obj_getlistsize (rules_list); i++)
 	{
 		ptr_rule = (PITEM_RULE)_r_obj_getlistitem (rules_list, i);
+		_r_obj_addlistitem (rules, ptr_rule ? _r_obj_reference (ptr_rule) : NULL, NULL);
+	}
+
+	_r_queuedlock_releaseshared (&lock_rules);
+
+	for (ULONG_PTR i = 0; i < _r_obj_getlistsize (rules); i++)
+	{
+		ptr_rule = (PITEM_RULE)_r_obj_getlistitem (rules, i);
 
 		if (ptr_rule)
 			_app_listview_addruleitem (hwnd, ptr_rule, i, FALSE);
 	}
 
-	_r_queuedlock_releaseshared (&lock_rules);
+	_r_obj_dereference (rules);
 }
 
 VOID _app_listview_addappitem (

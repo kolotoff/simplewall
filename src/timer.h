@@ -15,6 +15,12 @@ VOID _app_timer_set (
 	_In_ LONG64 seconds
 );
 
+VOID _app_timer_setdeadline (
+	_In_opt_ HWND hwnd,
+	_Inout_ PITEM_APP ptr_app,
+	_In_ LONG64 deadline
+);
+
 BOOLEAN _app_timer_reset (
 	_In_opt_ HWND hwnd,
 	_Inout_ PITEM_APP ptr_app,

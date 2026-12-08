@@ -99,6 +99,7 @@ HICON _app_icons_getsafeapp_hicon (
 {
 	PICON_INFORMATION icon_info;
 	PITEM_APP ptr_app;
+	PR_STRING path;
 	HICON hicon;
 	LONG icon_id;
 
@@ -108,22 +109,24 @@ HICON _app_icons_getsafeapp_hicon (
 	if (!ptr_app)
 		return icon_info->app_hicon ? CopyIcon (icon_info->app_hicon) : NULL;
 
-	if (_r_obj_isstringempty (ptr_app->real_path))
+	if (!_app_getappinfo (ptr_app, INFO_PATH, &path, sizeof (path)))
 	{
 		_r_obj_dereference (ptr_app);
 		return NULL;
 	}
 
-	if (_r_config_getboolean (L"IsIconsHidden", FALSE, NULL) || !_app_isappvalidbinary (ptr_app->real_path))
+	if (_r_config_getboolean (L"IsIconsHidden", FALSE, NULL) || !_app_isappvalidbinary (path))
 	{
 		hicon = _app_icons_getdefaulttype_hicon (ptr_app->type, icon_info);
 
+		_r_obj_dereference (path);
 		_r_obj_dereference (ptr_app);
 
 		return hicon;
 	}
 
-	_app_icons_loadfromfile (ptr_app->real_path, ptr_app->type, &icon_id, &hicon, TRUE);
+	_app_icons_loadfromfile (path, ptr_app->type, &icon_id, &hicon, TRUE);
+	_r_obj_dereference (path);
 
 	if (!icon_id || ((ptr_app->type == DATA_APP_SERVICE || ptr_app->type == DATA_APP_UWP) && icon_id == icon_info->app_icon_id))
 	{

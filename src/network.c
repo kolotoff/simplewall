@@ -871,7 +871,7 @@ VOID _app_network_printlistviewtable (
 
 		_app_listview_addnetworkitem (network_context->hwnd, network_hash);
 
-		if (ptr_network->app_hash && ptr_network->path)
+		if (ptr_network->app_hash && _app_isappvalidbinary (ptr_network->path))
 			_app_getfileinformation (ptr_network->path, ptr_network->app_hash, ptr_network->type, IDC_NETWORK);
 
 		// resolve network address

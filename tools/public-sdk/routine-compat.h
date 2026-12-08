@@ -90,10 +90,85 @@ static inline NTSTATUS sw_compat_decompress (
 	}
 }
 #define _r_sys_decompressbuffer sw_compat_decompress
-static inline NTSTATUS sw_compat_filehash (PR_STRING_PTR output, LPCWSTR algorithm, PCR_STRINGREF path, HANDLE file)
+static inline NTSTATUS sw_compat_filehash (
+	_Out_ PR_STRING_PTR output,
+	_In_ LPCWSTR algorithm,
+	_In_opt_ PCR_STRINGREF path,
+	_In_opt_ HANDLE file
+)
 {
+	R_CRYPT_CONTEXT context;
+	LARGE_INTEGER start = {0}, original_position;
+	PVOID buffer;
+	DWORD bytes_read, error;
+	NTSTATUS status;
+	BOOLEAN owns_file = !file;
+
 	*output = NULL;
-	return _r_crypt_getfilehash (algorithm, (PR_STRINGREF)path, file, output);
+
+	if (owns_file)
+	{
+		if (!path)
+			return STATUS_INVALID_PARAMETER;
+
+		status = _r_fs_openfile (&file, path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, 0, FALSE);
+
+		if (!NT_SUCCESS (status))
+			return status;
+	}
+	else if (!SetFilePointerEx (file, start, &original_position, FILE_CURRENT) ||
+		!SetFilePointerEx (file, start, NULL, FILE_BEGIN))
+	{
+		return _r_sys_doserrortontstatus (GetLastError ());
+	}
+
+	status = _r_crypt_createhashcontext (&context, algorithm);
+
+	if (!NT_SUCCESS (status))
+		goto CleanupExit;
+
+	buffer = _r_mem_allocate (PR_SIZE_BUFFER);
+
+	for (;;)
+	{
+		if (!ReadFile (file, buffer, PR_SIZE_BUFFER, &bytes_read, NULL))
+		{
+			error = GetLastError ();
+
+			if (error != ERROR_HANDLE_EOF)
+				status = _r_sys_doserrortontstatus (error);
+
+			break;
+		}
+
+		if (!bytes_read)
+			break;
+
+		status = _r_crypt_hashbuffer (&context, buffer, bytes_read);
+
+		if (!NT_SUCCESS (status))
+			break;
+	}
+
+	if (NT_SUCCESS (status))
+		status = _r_crypt_finalhashcontext (&context, output, NULL);
+
+	_r_mem_free (buffer);
+	_r_crypt_destroycryptcontext (&context);
+
+CleanupExit:
+
+	if (owns_file)
+	{
+		NtClose (file);
+	}
+	else if (!SetFilePointerEx (file, original_position, NULL, FILE_BEGIN) && NT_SUCCESS (status))
+	{
+		status = _r_sys_doserrortontstatus (GetLastError ());
+		_r_obj_clearreference ((PVOID_PTR)output);
+	}
+
+	return status;
 }
 #define _r_crypt_getfilehash sw_compat_filehash
 #define _r_str_environmentexpandstring(out, environment, name)                                                         \

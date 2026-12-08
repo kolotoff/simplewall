@@ -208,7 +208,7 @@ VOID _app_config_apply (
 
 		case IDM_RULE_ALLOWWINDOWSUPDATE:
 		{
-			new_val = !_app_wufixenabled ();
+			new_val = !_r_config_getboolean (L"IsWUFixEnabled", FALSE, NULL);
 			break;
 		}
 
@@ -562,6 +562,8 @@ VOID _app_config_apply (
 				_r_queuedlock_releaseshared (&lock_apps);
 			}
 
+			_app_fileloggingenable (hwnd);
+
 			break;
 		}
 
@@ -572,6 +574,17 @@ VOID _app_config_apply (
 
 			if (hmenu)
 				_r_menu_checkitem (hmenu, IDM_USENETWORKRESOLUTION_CHK, 0, MF_BYCOMMAND, new_val);
+
+			if (new_val)
+			{
+				_app_resolveexistingrows (hwnd, IDC_NETWORK);
+				_app_resolveexistingrows (hwnd, IDC_LOG);
+			}
+
+			_app_search_applyfilter (hwnd, IDC_NETWORK, config.search_string);
+			_app_search_applyfilter (hwnd, IDC_LOG, config.search_string);
+			_r_listview_redraw (hwnd, IDC_NETWORK);
+			_r_listview_redraw (hwnd, IDC_LOG);
 
 			break;
 		}
@@ -2227,6 +2240,34 @@ INT_PTR CALLBACK DlgProc (
 			return TRUE;
 		}
 
+		case WM_APP_ADDRESS_RESOLVED:
+		{
+			PITEM_LISTVIEW_CONTEXT row;
+			INT listview_id = (INT)wparam;
+			INT item_id;
+
+			if (listview_id != IDC_NETWORK && listview_id != IDC_LOG)
+				return TRUE;
+
+			if (!_r_obj_isstringempty (config.search_string))
+			{
+				item_id = _app_listview_finditem (hwnd, listview_id, (ULONG_PTR)lparam);
+
+				if (item_id == INT_ERROR)
+					return TRUE;
+
+				row = (PITEM_LISTVIEW_CONTEXT)_r_listview_getitemlparam (hwnd, listview_id, item_id);
+
+				if (row)
+					_app_search_applyfilteritem (hwnd, listview_id, item_id, row, config.search_string);
+			}
+
+			if (_r_wnd_isvisible (hwnd, FALSE))
+				_r_listview_redraw (hwnd, listview_id);
+
+			return TRUE;
+		}
+
 		case WM_APP_TIMER_EXPIRED:
 		{
 			_app_timer_expire (hwnd, (ULONG)wparam, (PTP_TIMER)lparam);
@@ -2611,7 +2652,7 @@ INT_PTR CALLBACK DlgProc (
 					LPNMLISTVIEW lpnmlv = (LPNMLISTVIEW)lparam;
 					PITEM_RULE ptr_rule;
 					PITEM_APP ptr_app;
-					PR_LIST rules;
+					PR_LIST items;
 					ULONG_PTR rule_idx;
 					ULONG app_hash;
 					BOOLEAN is_changed = FALSE, is_enabled;
@@ -2636,32 +2677,14 @@ INT_PTR CALLBACK DlgProc (
 
 							if (ptr_app->is_enabled != is_enabled)
 							{
-								if (is_enabled && _app_istimerset (ptr_app))
-									_app_timer_reset (NULL, ptr_app, FALSE);
-
-								ptr_app->is_enabled = is_enabled;
-								is_changed = TRUE;
+								items = _r_obj_createlist (1, NULL);
+								_r_obj_addlistitem (items, ptr_app, NULL);
+								is_changed = _app_setcheckeditems (items, TRUE, is_enabled);
+								_r_obj_dereference (items);
 
 								_app_listview_lock (hwnd, (INT)(INT_PTR)lpnmlv->hdr.idFrom);
 								_app_setappiteminfo (hwnd, (INT)(INT_PTR)lpnmlv->hdr.idFrom, lpnmlv->iItem, ptr_app);
 								_app_listview_unlock (hwnd, (INT)(INT_PTR)lpnmlv->hdr.idFrom);
-
-								if (is_enabled)
-									_app_notify_freeobject (NULL, ptr_app);
-
-								if (!is_enabled && _app_istimerset (ptr_app))
-									_app_timer_reset (hwnd, ptr_app, TRUE);
-
-								if (_wfp_isfiltersinstalled ())
-								{
-									rules = _r_obj_createlist (0x01, NULL);
-
-									_r_obj_addlistitem (rules, ptr_app, NULL);
-
-									_wfp_createappfilters (_wfp_getenginehandle (), rules, DBG_ARG, FALSE);
-
-									_r_obj_dereference (rules);
-								}
 							}
 
 							_r_obj_dereference (ptr_app);
@@ -2676,24 +2699,14 @@ INT_PTR CALLBACK DlgProc (
 
 							if (ptr_rule->is_enabled != is_enabled)
 							{
+								items = _r_obj_createlist (1, NULL);
+								_r_obj_addlistitem (items, ptr_rule, NULL);
+								is_changed = _app_setcheckeditems (items, FALSE, is_enabled);
+								_r_obj_dereference (items);
+
 								_app_listview_lock (hwnd, (INT)(INT_PTR)lpnmlv->hdr.idFrom);
-
-								_app_ruleenable (ptr_rule, is_enabled, TRUE);
-								is_changed = TRUE;
 								_app_setruleiteminfo (hwnd, (INT)(INT_PTR)lpnmlv->hdr.idFrom, lpnmlv->iItem, ptr_rule, TRUE);
-
 								_app_listview_unlock (hwnd, (INT)(INT_PTR)lpnmlv->hdr.idFrom);
-
-								if (_wfp_isfiltersinstalled ())
-								{
-									rules = _r_obj_createlist (1, NULL);
-
-									_r_obj_addlistitem (rules, ptr_rule, NULL);
-
-									_wfp_createrulefilters (_wfp_getenginehandle (), rules, DBG_ARG, FALSE);
-
-									_r_obj_dereference (rules);
-								}
 							}
 
 							_r_obj_dereference (ptr_rule);
@@ -3189,23 +3202,13 @@ INT_PTR CALLBACK DlgProc (
 
 				case IDM_ICONSISHIDDEN:
 				{
-					PITEM_APP ptr_app = NULL;
-					ULONG_PTR enum_key = 0;
+					PITEM_TAB_CONTEXT tab_context = _app_listview_getcontext (hwnd, INT_ERROR);
 					BOOLEAN new_val = _r_config_invertboolean (L"IsIconsHidden", FALSE, NULL);
 
 					_r_menu_checkitem (GetMenu (hwnd), ctrl_id, 0, MF_BYCOMMAND, new_val);
 
-					if (!new_val)
-					{
-						_r_queuedlock_acquireshared (&lock_apps);
-
-						while (_r_obj_enumhashtablepointer (apps_table, (PVOID_PTR)&ptr_app, NULL, &enum_key))
-						{
-							_app_getfileinformation (ptr_app->real_path, ptr_app->app_hash, ptr_app->type, _app_listview_getbytype (ptr_app->type));
-						}
-
-						_r_queuedlock_releaseshared (&lock_apps);
-					}
+					if (tab_context)
+						_r_listview_redraw (hwnd, tab_context->listview_id);
 
 					break;
 				}

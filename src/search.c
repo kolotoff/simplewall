@@ -331,7 +331,7 @@ BOOLEAN _app_search_applyfilteritem (
 	PITEM_APP ptr_app = NULL;
 	PITEM_LOG ptr_log = NULL;
 	PR_STRING string;
-	BOOLEAN is_changed, is_hidden;
+	BOOLEAN is_changed, is_hidden, is_resolutionenabled;
 
 	is_hidden = !_r_obj_isstringempty (search_string);
 
@@ -408,10 +408,12 @@ BOOLEAN _app_search_applyfilteritem (
 			if (_app_search_isstringfound (string, &search_string->sr))
 				goto MatchFound;
 
+			is_resolutionenabled = _r_config_getboolean (L"IsNetworkResolutionsEnabled", TRUE, NULL);
+
 			// local host
 			string = (PR_STRING)_InterlockedCompareExchangePointer ((volatile PVOID_PTR)&ptr_network->local_host_str, NULL, NULL);
 
-			if (_app_search_isstringfound (string, &search_string->sr))
+			if (is_resolutionenabled && _app_search_isstringfound (string, &search_string->sr))
 				goto MatchFound;
 
 			// remote address
@@ -423,7 +425,7 @@ BOOLEAN _app_search_applyfilteritem (
 			// remote host
 			string = (PR_STRING)_InterlockedCompareExchangePointer ((volatile PVOID_PTR)&ptr_network->remote_host_str, NULL, NULL);
 
-			if (_app_search_isstringfound (string, &search_string->sr))
+			if (is_resolutionenabled && _app_search_isstringfound (string, &search_string->sr))
 				goto MatchFound;
 
 			// protocol
@@ -462,10 +464,12 @@ BOOLEAN _app_search_applyfilteritem (
 			if (_app_search_isstringfound (string, &search_string->sr))
 				goto MatchFound;
 
+			is_resolutionenabled = _r_config_getboolean (L"IsNetworkResolutionsEnabled", TRUE, NULL);
+
 			// local host
 			string = (PR_STRING)_InterlockedCompareExchangePointer ((volatile PVOID_PTR)&ptr_log->local_host_str, NULL, NULL);
 
-			if (_app_search_isstringfound (string, &search_string->sr))
+			if (is_resolutionenabled && _app_search_isstringfound (string, &search_string->sr))
 				goto MatchFound;
 
 			// remote address
@@ -477,7 +481,7 @@ BOOLEAN _app_search_applyfilteritem (
 			// remote host
 			string = (PR_STRING)_InterlockedCompareExchangePointer ((volatile PVOID_PTR)&ptr_log->remote_host_str, NULL, NULL);
 
-			if (_app_search_isstringfound (string, &search_string->sr))
+			if (is_resolutionenabled && _app_search_isstringfound (string, &search_string->sr))
 				goto MatchFound;
 
 			// protocol

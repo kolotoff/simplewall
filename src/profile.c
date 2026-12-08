@@ -3,7 +3,7 @@
 
 #include "global.h"
 
-static R_QUEUED_LOCK app_hash_lock = PR_QUEUED_LOCK_INIT;
+static R_QUEUED_LOCK app_metadata_lock = PR_QUEUED_LOCK_INIT;
 
 _Success_ (return)
 BOOLEAN _app_getappinfo (
@@ -19,17 +19,18 @@ BOOLEAN _app_getappinfo (
 	{
 		case INFO_PATH:
 		{
-			PVOID ptr;
+			PR_STRING path;
 
 			if (length != sizeof (PR_STRING))
 				return FALSE;
 
-			if (ptr_app->real_path)
+			_r_queuedlock_acquireshared (&app_metadata_lock);
+			path = _r_obj_referencesafe (ptr_app->real_path);
+			_r_queuedlock_releaseshared (&app_metadata_lock);
+
+			if (path)
 			{
-				ptr = _r_obj_reference (ptr_app->real_path);
-
-				RtlCopyMemory (buffer, &ptr, length);
-
+				RtlCopyMemory (buffer, &path, length);
 				return TRUE;
 			}
 
@@ -70,9 +71,9 @@ BOOLEAN _app_getappinfo (
 			if (length != sizeof (PR_STRING))
 				return FALSE;
 
-			_r_queuedlock_acquireshared (&app_hash_lock);
+			_r_queuedlock_acquireshared (&app_metadata_lock);
 			hash = _r_obj_referencesafe (ptr_app->hash);
-			_r_queuedlock_releaseshared (&app_hash_lock);
+			_r_queuedlock_releaseshared (&app_metadata_lock);
 
 			if (hash)
 			{
@@ -215,9 +216,9 @@ BOOLEAN _app_setappinfo (
 
 		case INFO_HASH:
 		{
-			_r_queuedlock_acquireexclusive (&app_hash_lock);
+			_r_queuedlock_acquireexclusive (&app_metadata_lock);
 			_r_obj_movereference ((PVOID_PTR)&ptr_app->hash, value);
-			_r_queuedlock_releaseexclusive (&app_hash_lock);
+			_r_queuedlock_releaseexclusive (&app_metadata_lock);
 
 			return TRUE;
 		}
@@ -244,7 +245,7 @@ BOOLEAN _app_setappinfo (
 			// check timer expiration
 			if (timestamp <= _r_unixtime_now ())
 			{
-				_wfp_destroyfilters_array (_wfp_getenginehandle (), ptr_app->guids, DBG_ARG);
+				_wfp_destroyfilters_array (_wfp_getenginehandle (), ptr_app->guids, DBG_ARG, FALSE);
 
 				ptr_app->timer = 0;
 				ptr_app->is_enabled = FALSE;
@@ -262,9 +263,18 @@ BOOLEAN _app_setappinfo (
 
 		case INFO_DISABLE:
 		{
-			ptr_app->is_enabled = FALSE;
+			BOOLEAN is_success;
 
-			_wfp_destroyfilters_array (_wfp_getenginehandle (), ptr_app->guids, DBG_ARG);
+			_r_queuedlock_acquireexclusive (&lock_transaction);
+			is_success = _wfp_destroyfilters_array (_wfp_getenginehandle (), ptr_app->guids, DBG_ARG, TRUE);
+
+			if (is_success)
+				ptr_app->is_enabled = FALSE;
+
+			_r_queuedlock_releaseexclusive (&lock_transaction);
+
+			if (!is_success)
+				return FALSE;
 
 			_app_listview_updateitemby_param (_r_app_gethwnd (), ptr_app->app_hash, TRUE);
 
@@ -308,19 +318,21 @@ BOOLEAN _app_setappinfo (
 
 BOOLEAN _app_compareexchangeapphash (
 	_Inout_ PITEM_APP ptr_app,
+	_In_ PR_STRING path,
 	_In_opt_ PR_STRING expected,
 	_In_opt_ PR_STRING update
 )
 {
 	BOOLEAN is_match;
 
-	_r_queuedlock_acquireexclusive (&app_hash_lock);
-	is_match = ptr_app->hash == expected;
+	_r_queuedlock_acquireexclusive (&app_metadata_lock);
+	is_match = ptr_app->hash == expected && ptr_app->real_path &&
+		_r_str_isequal (&ptr_app->real_path->sr, &path->sr, TRUE);
 
 	if (is_match)
 		_r_obj_movereference ((PVOID_PTR)&ptr_app->hash, _r_obj_referencesafe (update));
 
-	_r_queuedlock_releaseexclusive (&app_hash_lock);
+	_r_queuedlock_releaseexclusive (&app_metadata_lock);
 
 	return is_match;
 }
@@ -590,15 +602,32 @@ PITEM_APP _app_addapplication (
 	if (!ptr_app)
 		return ptr_existing;
 
+	_app_getfileinformation (ptr_app->real_path, app_hash, ptr_app->type, _app_listview_getbytype (ptr_app->type));
+
 	// insert item
 	if (hwnd)
 		_app_listview_addappitem (hwnd, ptr_app);
 
-	// queue file information
-	if (!_r_obj_isstringempty (ptr_app->real_path) && _app_isappvalidbinary (ptr_app->real_path))
-		_app_getfileinformation (ptr_app->real_path, app_hash, ptr_app->type, _app_listview_getbytype (ptr_app->type));
-
 	return ptr_app;
+}
+
+VOID _app_refreshapplicationpath (
+	_Inout_ PITEM_APP ptr_app,
+	_In_ PR_STRING path
+)
+{
+	BOOLEAN is_changed;
+
+	_r_queuedlock_acquireexclusive (&app_metadata_lock);
+	is_changed = !ptr_app->real_path || !_r_str_isequal (&ptr_app->real_path->sr, &path->sr, TRUE);
+
+	if (is_changed)
+		_r_obj_movereference ((PVOID_PTR)&ptr_app->real_path, _r_obj_reference (path));
+
+	_r_queuedlock_releaseexclusive (&app_metadata_lock);
+
+	if (is_changed)
+		_app_getfileinformation (path, ptr_app->app_hash, ptr_app->type, _app_listview_getbytype (ptr_app->type));
 }
 
 PITEM_RULE _app_addrule (
@@ -1124,6 +1153,87 @@ VOID _app_setruleiteminfo (
 	}
 }
 
+BOOLEAN _app_setcheckeditems (
+	_In_ PR_LIST items,
+	_In_ BOOLEAN is_app,
+	_In_ BOOLEAN is_enabled
+)
+{
+	PITEM_APP ptr_app;
+	PITEM_RULE ptr_rule;
+	BOOLEAN is_success;
+
+	_r_queuedlock_acquireexclusive (&lock_profile);
+	_r_queuedlock_acquireexclusive (&lock_transaction);
+
+	for (ULONG_PTR i = 0; i < _r_obj_getlistsize (items); i++)
+	{
+		if (is_app)
+		{
+			ptr_app = (PITEM_APP)_r_obj_getlistitem (items, i);
+			ptr_app->is_enabled = is_enabled;
+		}
+		else
+		{
+			ptr_rule = (PITEM_RULE)_r_obj_getlistitem (items, i);
+			_app_ruleenable (ptr_rule, is_enabled, TRUE);
+		}
+	}
+
+	is_success = _wfp_updatecheckeditems (_wfp_getenginehandle (), items, is_app);
+
+	for (ULONG_PTR i = 0; i < _r_obj_getlistsize (items); i++)
+	{
+		if (is_app)
+		{
+			ptr_app = (PITEM_APP)_r_obj_getlistitem (items, i);
+
+			if (is_success)
+				_app_timer_remove (ptr_app);
+			else
+				ptr_app->is_enabled = !is_enabled;
+		}
+		else if (!is_success)
+		{
+			ptr_rule = (PITEM_RULE)_r_obj_getlistitem (items, i);
+			_app_ruleenable (ptr_rule, !is_enabled, TRUE);
+		}
+	}
+
+	_r_queuedlock_releaseexclusive (&lock_transaction);
+	_r_queuedlock_releaseexclusive (&lock_profile);
+
+	if (is_success && is_app && is_enabled)
+	{
+		for (ULONG_PTR i = 0; i < _r_obj_getlistsize (items); i++)
+			_app_notify_freeobject (NULL, (PITEM_APP)_r_obj_getlistitem (items, i));
+	}
+
+	return is_success;
+}
+
+ULONG_PTR _app_publishrule (
+	_In_ PITEM_RULE ptr_rule
+)
+{
+	PR_LIST rules;
+	ULONG_PTR rule_idx = SIZE_MAX;
+
+	_r_queuedlock_acquireexclusive (&lock_rules);
+	_r_obj_addlistitem (rules_list, _r_obj_reference (ptr_rule), &rule_idx);
+	_r_queuedlock_releaseexclusive (&lock_rules);
+
+	if (rule_idx != SIZE_MAX)
+	{
+		rules = _r_obj_createlist (1, NULL);
+		_r_obj_addlistitem (rules, ptr_rule, NULL);
+		_wfp_createrulefilters (_wfp_getenginehandle (), rules, DBG_ARG, FALSE);
+		_r_obj_dereference (rules);
+	}
+
+	return rule_idx;
+}
+
 VOID _app_ruleenable (
 	_Inout_ PITEM_RULE ptr_rule,
 	_In_ BOOLEAN is_enable,
@@ -1167,6 +1277,8 @@ BOOLEAN _app_ruleblocklistsetchange (
 	if (new_state == INT_ERROR)
 		return FALSE; // don't change
 
+	ptr_rule->is_enabled_default = (new_state != 0);
+
 	if (new_state == 0 && !ptr_rule->is_enabled)
 		return FALSE; // not changed
 
@@ -1180,8 +1292,7 @@ BOOLEAN _app_ruleblocklistsetchange (
 
 	ptr_rule->action = (new_state != 1) ? FWP_ACTION_BLOCK : FWP_ACTION_PERMIT;
 
-	ptr_rule->is_enabled_default = ptr_rule->is_enabled; // set default value for rule
-	ptr_rule->is_enabled = (new_state != 0);
+	ptr_rule->is_enabled = ptr_rule->is_enabled_default;
 
 	return TRUE;
 }
@@ -1229,6 +1340,8 @@ VOID _app_ruleblocklistset (
 	rules = _r_obj_createlist (0x10, &_r_obj_dereference);
 	indices = _r_obj_createarray (sizeof (ULONG_PTR), 0x10, NULL);
 
+	_r_queuedlock_acquireexclusive (&lock_profile);
+	_r_queuedlock_acquireexclusive (&lock_transaction);
 	_r_queuedlock_acquireexclusive (&lock_rules);
 
 	for (ULONG_PTR i = 0; i < _r_obj_getlistsize (rules_list); i++)
@@ -1253,7 +1366,13 @@ VOID _app_ruleblocklistset (
 	{
 		ptr_rule = (PITEM_RULE)_r_obj_getlistitem (rules, i);
 		_app_ruleenable (ptr_rule, !!ptr_rule->is_enabled, FALSE);
+	}
 
+	_r_queuedlock_releaseexclusive (&lock_transaction);
+	_r_queuedlock_releaseexclusive (&lock_profile);
+
+	for (ULONG_PTR i = 0; i < changes_count; i++)
+	{
 		if (hwnd)
 			_app_listview_updateitemby_param (hwnd, *(PULONG_PTR)_r_obj_getarrayitem (indices, i), FALSE);
 	}
@@ -1768,11 +1887,11 @@ static VOID _app_profile_refresh ()
 	_app_autorules_clear ();
 
 	// generate services list
-	_app_package_getserviceslist (NULL);
+	_app_package_getserviceslist (NULL, FALSE);
 
 	// generate uwp packages list (win8+)
 	if (_r_sys_isosversiongreaterorequal (WINDOWS_8))
-		_app_package_getpackageslist (NULL);
+		_app_package_getpackageslist (NULL, FALSE);
 }
 
 static NTSTATUS _app_profile_load_defaults ()
@@ -1981,10 +2100,10 @@ NTSTATUS _app_profile_reset (
 
 	_r_queuedlock_acquireexclusive (&lock_profile);
 
-	// Keep the timestamped recovery copy while preparing default settings.
+	// Preserve both copies in case profile load recovered from the rolling backup.
 	status = _r_path_makebackup (&profile_info.profile_path->sr, FALSE);
 
-	if (_app_profile_ismissing (status))
+	if (NT_SUCCESS (status) || _app_profile_ismissing (status))
 		status = _r_path_makebackup (&profile_info.profile_path_backup->sr, FALSE);
 
 	if (!NT_SUCCESS (status) && !_app_profile_ismissing (status))

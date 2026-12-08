@@ -38,6 +38,7 @@ BOOLEAN _app_setappinfo (
 
 BOOLEAN _app_compareexchangeapphash (
 	_Inout_ PITEM_APP ptr_app,
+	_In_ PR_STRING path,
 	_In_opt_ PR_STRING expected,
 	_In_opt_ PR_STRING update
 );
@@ -72,6 +73,11 @@ PITEM_APP _app_addapplication (
 	_In_ PR_STRING path,
 	_In_opt_ PR_STRING display_name,
 	_In_opt_ PR_STRING real_path
+);
+
+VOID _app_refreshapplicationpath (
+	_Inout_ PITEM_APP ptr_app,
+	_In_ PR_STRING path
 );
 
 PITEM_RULE _app_addrule (
@@ -198,6 +204,16 @@ VOID _app_setruleiteminfo (
 	_In_ INT item_id,
 	_In_ PITEM_RULE ptr_rule,
 	_In_ BOOLEAN include_apps
+);
+
+BOOLEAN _app_setcheckeditems (
+	_In_ PR_LIST items,
+	_In_ BOOLEAN is_app,
+	_In_ BOOLEAN is_enabled
+);
+
+ULONG_PTR _app_publishrule (
+	_In_ PITEM_RULE ptr_rule
 );
 
 VOID _app_ruleenable (

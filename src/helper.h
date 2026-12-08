@@ -191,6 +191,11 @@ PR_STRING _app_resolveaddress_interlocked (
 	_In_ BOOLEAN is_resolutionenabled
 );
 
+VOID _app_resolveexistingrows (
+	_In_ HWND hwnd,
+	_In_ INT listview_id
+);
+
 VOID _app_fileloggingenable (
 	_In_ HWND hwnd
 );
@@ -202,7 +207,7 @@ VOID _app_filemonitor_update (
 );
 
 VOID _app_getfileinformation (
-	_In_ PR_STRING path,
+	_In_opt_ PR_STRING path,
 	_In_ ULONG app_hash,
 	_In_ ENUM_TYPE_DATA type,
 	_In_ INT listview_id
@@ -226,8 +231,6 @@ VOID NTAPI _app_queue_notifyinformation (
 VOID NTAPI _app_queue_resolveinformation (
 	_In_ PVOID arglist
 );
-
-BOOLEAN _app_wufixenabled ();
 
 VOID _app_wufixenable (
 	_In_opt_ HWND hwnd,

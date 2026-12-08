@@ -806,7 +806,9 @@ static VOID _app_notify_setdetails (
 	const INT labels[] = {IDS_SIGNATURE, IDS_ADDRESS, IDS_HOST};
 	const INT controls[] = {IDC_SIGNATURE_ID, IDC_ADDRESS_ID, IDC_HOST_ID};
 	const INT values[] = {IDC_SIGNATURE_TEXT, IDC_ADDRESS_TEXT, IDC_HOST_TEXT};
-	PR_STRING data[] = {details->signature, details->address, details->host};
+	BOOLEAN show_signature = _r_config_getboolean (L"IsCertificatesEnabled", TRUE, NULL);
+	BOOLEAN show_host = _r_config_getboolean (L"IsNetworkResolutionsEnabled", TRUE, NULL);
+	PR_STRING data[] = {show_signature ? details->signature : NULL, details->address, show_host ? details->host : NULL};
 	PITEM_LOG displayed_log;
 	PR_STRING label;
 	R_STRINGREF value;
@@ -832,7 +834,7 @@ static VOID _app_notify_setdetails (
 	for (ULONG i = 0; i < RTL_NUMBER_OF (controls); i++)
 	{
 		label = _r_obj_concatstrings (2, _r_locale_getstring (labels[i]), L":");
-		_r_obj_initializestringref (&value, _r_obj_getstringordefault (data[i], _r_locale_getstring (i ? IDS_STATUS_EMPTY : IDS_SIGN_UNSIGNED)));
+		_r_obj_initializestringref (&value, _r_obj_getstringordefault (data[i], _r_locale_getstring (i == 0 && show_signature ? IDS_SIGN_UNSIGNED : IDS_STATUS_EMPTY)));
 		_r_ctrl_settablestring (hwnd, &hdefer, controls[i], &label->sr, values[i], &value);
 		_r_obj_dereference (label);
 	}
@@ -1435,14 +1437,12 @@ INT_PTR CALLBACK NotificationProc (
 
 					if (context)
 					{
-						_r_queuedlock_acquireexclusive (&lock_rules);
-						_r_obj_addlistitem (rules_list, _r_obj_reference (ptr_rule), &rule_idx);
-						_r_queuedlock_releaseexclusive (&lock_rules);
+						rule_idx = _app_publishrule (ptr_rule);
 
 						hmain = _r_app_gethwnd ();
 
 						// set rule information
-						if (hmain)
+						if (hmain && rule_idx != SIZE_MAX)
 						{
 							_app_listview_addruleitem (hmain, ptr_rule, rule_idx, TRUE);
 

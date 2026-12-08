@@ -15,7 +15,7 @@ BOOLEAN _app_package_isnotexists (
 		return TRUE;
 
 	// there we try to found new packages (HACK!!!)
-	_app_package_getpackageslist (_r_app_gethwnd ());
+	_app_package_getpackageslist (_r_app_gethwnd (), FALSE);
 
 	return _app_isappfound (app_hash);
 }
@@ -87,7 +87,8 @@ CleanupExit:
 
 static VOID _app_package_getpackagebyname (
 	_In_ HANDLE hroot,
-	_In_ PR_STRING key_name
+	_In_ PR_STRING key_name,
+	_In_opt_ PR_HASHTABLE refreshed
 )
 {
 	PR_STRING display_name = NULL, package_sid_string = NULL, real_path = NULL;
@@ -96,6 +97,7 @@ static VOID _app_package_getpackagebyname (
 	HANDLE hsubkey = NULL;
 	LONG64 timestamp;
 	ULONG app_hash;
+	BOOLEAN is_existing;
 	NTSTATUS status;
 
 	status = _r_reg_openkey (&hsubkey, hroot, key_name->buffer, 0, KEY_READ);
@@ -121,10 +123,10 @@ static VOID _app_package_getpackagebyname (
 	if (!NT_SUCCESS (status))
 		goto CleanupExit;
 
-	// already exists (skip)
 	app_hash = _r_str_gethash (&package_sid_string->sr, TRUE);
+	is_existing = _app_isappfound (app_hash);
 
-	if (_app_isappfound (app_hash))
+	if (refreshed ? !!_r_obj_findhashtable (refreshed, app_hash) : is_existing)
 		goto CleanupExit;
 
 	// parse package information
@@ -138,9 +140,13 @@ static VOID _app_package_getpackagebyname (
 
 	if (ptr_app)
 	{
-		status = _r_reg_queryinfo (hsubkey, NULL, &timestamp);
+		if (refreshed && real_path && ptr_app->type == DATA_APP_UWP)
+		{
+			_app_refreshapplicationpath (ptr_app, real_path);
+			_r_obj_addhashtableitem (refreshed, app_hash, NULL);
+		}
 
-		if (NT_SUCCESS (status))
+		if (!is_existing && NT_SUCCESS (_r_reg_queryinfo (hsubkey, NULL, &timestamp)))
 			_app_setappinfo (ptr_app, INFO_TIMESTAMP, &timestamp);
 
 		_r_obj_dereference (ptr_app);
@@ -166,7 +172,8 @@ CleanupExit:
 
 static VOID _app_package_getpackagebysid (
 	_In_ HANDLE hroot,
-	_In_ PR_STRING key_name
+	_In_ PR_STRING key_name,
+	_In_opt_ PR_HASHTABLE refreshed
 )
 {
 	PR_STRING display_name = NULL, moniker = NULL, real_path = NULL;
@@ -174,12 +181,13 @@ static VOID _app_package_getpackagebysid (
 	HANDLE hsubkey = NULL;
 	LONG64 timestamp = 0;
 	ULONG app_hash;
+	BOOLEAN is_existing;
 	NTSTATUS status;
 
-	// already exists (skip)
 	app_hash = _r_str_gethash (&key_name->sr, TRUE);
+	is_existing = _app_isappfound (app_hash);
 
-	if (_app_isappfound (app_hash))
+	if (refreshed ? !!_r_obj_findhashtable (refreshed, app_hash) : is_existing)
 		return;
 
 	status = _r_reg_openkey (&hsubkey, hroot, key_name->buffer, 0, KEY_READ);
@@ -208,9 +216,10 @@ static VOID _app_package_getpackagebysid (
 
 	if (ptr_app)
 	{
-		status = _r_reg_queryinfo (hsubkey, NULL, &timestamp);
+		if (refreshed && real_path && ptr_app->type == DATA_APP_UWP)
+			_app_refreshapplicationpath (ptr_app, real_path);
 
-		if (NT_SUCCESS (status))
+		if (!is_existing && NT_SUCCESS (_r_reg_queryinfo (hsubkey, NULL, &timestamp)))
 			_app_setappinfo (ptr_app, INFO_TIMESTAMP, &timestamp);
 
 		_r_obj_dereference (ptr_app);
@@ -319,16 +328,15 @@ VOID _app_package_refresh (
 	PITEM_APP ptr_app;
 	PR_LIST apps;
 	ULONG_PTR enum_key = 0;
-	LONG64 current_time;
 	INT listview_id;
 
 	if (type == DATA_APP_SERVICE)
 	{
-		_app_package_getserviceslist (hwnd);
+		_app_package_getserviceslist (hwnd, TRUE);
 	}
 	else if (type == DATA_APP_UWP)
 	{
-		_app_package_getpackageslist (hwnd);
+		_app_package_getpackageslist (hwnd, TRUE);
 	}
 	else
 	{
@@ -349,7 +357,6 @@ VOID _app_package_refresh (
 	_r_queuedlock_releaseshared (&lock_apps);
 
 	_r_listview_deleteallitems (hwnd, listview_id);
-	current_time = _r_unixtime_now ();
 
 	for (ULONG_PTR i = 0; i < _r_obj_getlistsize (apps); i++)
 	{
@@ -357,22 +364,27 @@ VOID _app_package_refresh (
 		_app_listview_addappitem (hwnd, ptr_app);
 
 		if (ptr_app->timer)
-			_app_timer_set (hwnd, ptr_app, ptr_app->timer - current_time);
+			_app_timer_setdeadline (hwnd, ptr_app, ptr_app->timer);
 	}
 
 	_r_obj_dereference (apps);
 }
 
 VOID _app_package_getpackageslist (
-	_In_opt_ HWND hwnd
+	_In_opt_ HWND hwnd,
+	_In_ BOOLEAN is_refresh
 )
 {
 	LPCWSTR reg_byname = L"Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages";
 	LPCWSTR reg_bysid = L"Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppContainer\\Mappings";
 	PR_STRING name;
+	PR_HASHTABLE refreshed = NULL;
 	HANDLE hkey;
 	ULONG index = 0;
 	NTSTATUS status;
+
+	if (is_refresh)
+		refreshed = _r_obj_createhashtable (sizeof (SHORT), 0x10, NULL);
 
 	// query packages by name
 	status = _r_reg_openkey (&hkey, HKEY_CURRENT_USER, reg_byname, 0, KEY_READ);
@@ -391,7 +403,7 @@ VOID _app_package_getpackageslist (
 			if (!NT_SUCCESS (status))
 				break;
 
-			_app_package_getpackagebyname (hkey, name);
+			_app_package_getpackagebyname (hkey, name, refreshed);
 
 			_r_obj_dereference (name);
 
@@ -420,7 +432,7 @@ VOID _app_package_getpackageslist (
 			if (!NT_SUCCESS (status))
 				break;
 
-			_app_package_getpackagebysid (hkey, name);
+			_app_package_getpackagebysid (hkey, name, refreshed);
 
 			_r_obj_dereference (name);
 
@@ -429,12 +441,16 @@ VOID _app_package_getpackageslist (
 
 		NtClose (hkey);
 	}
+
+	if (refreshed)
+		_r_obj_dereference (refreshed);
 }
 
 static VOID _app_package_addservice (
 	_In_ HANDLE hservices_key,
 	_In_ LPENUM_SERVICE_STATUS_PROCESS service,
-	_In_ BOOLEAN is_collect_instances
+	_In_ BOOLEAN is_collect_instances,
+	_In_ BOOLEAN is_refresh
 )
 {
 	PR_STRING converted_path, name_string, service_name, service_path;
@@ -443,9 +459,12 @@ static VOID _app_package_addservice (
 	HANDLE hkey;
 	LONG64 service_timestamp;
 	ULONG service_type;
+	BOOLEAN is_existing;
 	NTSTATUS status;
 
-	if (_app_isappfound (_r_str_gethash2 (service->lpServiceName, TRUE)))
+	is_existing = _app_isappfound (_r_str_gethash2 (service->lpServiceName, TRUE));
+
+	if (is_existing && !is_refresh)
 		return;
 
 	status = _r_reg_openkey (&hkey, hservices_key, service->lpServiceName, 0, KEY_READ);
@@ -484,9 +503,10 @@ static VOID _app_package_addservice (
 
 	if (ptr_app)
 	{
-		status = _r_reg_queryinfo (hkey, NULL, &service_timestamp);
+		if (is_existing && service_path && ptr_app->type == DATA_APP_SERVICE)
+			_app_refreshapplicationpath (ptr_app, service_path);
 
-		if (NT_SUCCESS (status))
+		if (!is_existing && NT_SUCCESS (_r_reg_queryinfo (hkey, NULL, &service_timestamp)))
 			_app_setappinfo (ptr_app, INFO_TIMESTAMP, &service_timestamp);
 
 		_r_obj_dereference (ptr_app);
@@ -504,7 +524,8 @@ CleanupExit:
 }
 
 VOID _app_package_getserviceslist (
-	_In_opt_ HWND hwnd
+	_In_opt_ HWND hwnd,
+	_In_ BOOLEAN is_refresh
 )
 {
 	LPCWSTR services_path = L"SYSTEM\\CurrentControlSet\\Services";
@@ -563,7 +584,7 @@ VOID _app_package_getserviceslist (
 			break;
 
 		for (ULONG i = 0; i < services_returned; i++)
-			_app_package_addservice (hservices_key, &services[i], is_collect_instances);
+			_app_package_addservice (hservices_key, &services[i], is_collect_instances, is_refresh);
 	}
 	while (!is_complete && resume_handle);
 

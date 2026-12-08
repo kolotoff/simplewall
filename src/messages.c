@@ -75,7 +75,7 @@ VOID _app_message_initialize (
 		_r_menu_checkitem (hmenu, IDM_RULE_BLOCKINBOUND, 0, MF_BYCOMMAND, _r_config_getboolean (L"BlockInboundConnections", TRUE, NULL));
 		_r_menu_checkitem (hmenu, IDM_RULE_ALLOWLOOPBACK, 0, MF_BYCOMMAND, _r_config_getboolean (L"AllowLoopbackConnections", TRUE, NULL));
 		_r_menu_checkitem (hmenu, IDM_RULE_ALLOW6TO4, 0, MF_BYCOMMAND, _r_config_getboolean (L"AllowIPv6", TRUE, NULL));
-		_r_menu_checkitem (hmenu, IDM_RULE_ALLOWWINDOWSUPDATE, 0, MF_BYCOMMAND, _app_wufixenabled ());
+		_r_menu_checkitem (hmenu, IDM_RULE_ALLOWWINDOWSUPDATE, 0, MF_BYCOMMAND, _r_config_getboolean (L"IsWUFixEnabled", FALSE, NULL));
 
 		if (_r_sys_isosversionlower (WINDOWS_10))
 			_r_menu_enableitem (hmenu, IDM_RULE_ALLOWWINDOWSUPDATE, FALSE, FALSE);
@@ -1340,6 +1340,9 @@ VOID _app_displayinfonetwork_callback (
 
 			case 2:
 			{
+				if (!_r_config_getboolean (L"IsNetworkResolutionsEnabled", TRUE, NULL))
+					break;
+
 				string = (PR_STRING)_InterlockedCompareExchangePointer ((volatile PVOID_PTR)&ptr_network->local_host_str, NULL, NULL);
 
 				_r_str_copy (lpnmlv->item.pszText, lpnmlv->item.cchTextMax, string ? string->buffer : _r_locale_getstring (IDS_LOADING));
@@ -1376,6 +1379,9 @@ VOID _app_displayinfonetwork_callback (
 
 			case 5:
 			{
+				if (!_r_config_getboolean (L"IsNetworkResolutionsEnabled", TRUE, NULL))
+					break;
+
 				string = (PR_STRING)_InterlockedCompareExchangePointer ((volatile PVOID_PTR)&ptr_network->remote_host_str, NULL, NULL);
 
 				_r_str_copy (lpnmlv->item.pszText, lpnmlv->item.cchTextMax, string ? string->buffer : _r_locale_getstring (IDS_LOADING));
@@ -1547,6 +1553,9 @@ VOID _app_displayinfolog_callback (
 
 			case 3:
 			{
+				if (!_r_config_getboolean (L"IsNetworkResolutionsEnabled", TRUE, NULL))
+					break;
+
 				string = (PR_STRING)_InterlockedCompareExchangePointer ((volatile PVOID_PTR)&ptr_log->local_host_str, NULL, NULL);
 
 				_r_str_copy (lpnmlv->item.pszText, lpnmlv->item.cchTextMax, string ? string->buffer : _r_locale_getstring (IDS_LOADING));
@@ -1583,6 +1592,9 @@ VOID _app_displayinfolog_callback (
 
 			case 6:
 			{
+				if (!_r_config_getboolean (L"IsNetworkResolutionsEnabled", TRUE, NULL))
+					break;
+
 				string = (PR_STRING)_InterlockedCompareExchangePointer ((volatile PVOID_PTR)&ptr_log->remote_host_str, NULL, NULL);
 
 				_r_str_copy (lpnmlv->item.pszText, lpnmlv->item.cchTextMax, string ? string->buffer : _r_locale_getstring (IDS_LOADING));
@@ -2075,105 +2087,90 @@ VOID _app_command_checkbox (
 	PITEM_TAB_CONTEXT tab_context;
 	PITEM_RULE ptr_rule;
 	PITEM_APP ptr_app;
-	PR_LIST rules;
-	ULONG hash_code;
-	INT item_id = INT_ERROR;
-	BOOLEAN is_changed = FALSE, new_val = (ctrl_id == IDM_CHECK);
+	PR_ARRAY rows;
+	PR_LIST items;
+	ULONG_PTR id_code;
+	INT listview_id, item_id = INT_ERROR;
+	BOOLEAN is_app, is_changed, is_enabled = (ctrl_id == IDM_CHECK);
 
 	tab_context = _app_listview_getcontext (hwnd, INT_ERROR);
 
 	if (!tab_context)
 		return;
 
-	rules = _r_obj_createlist (0x10, &_r_obj_dereference);
+	listview_id = tab_context->listview_id;
+	is_app = (listview_id >= IDC_APPS_PROFILE && listview_id <= IDC_APPS_UWP);
 
-	if (tab_context->listview_id >= IDC_APPS_PROFILE && tab_context->listview_id <= IDC_APPS_UWP)
+	if (!is_app && !(listview_id >= IDC_RULES_BLOCKLIST && listview_id <= IDC_RULES_CUSTOM))
+		return;
+
+	items = _r_obj_createlist (0x10, &_r_obj_dereference);
+	rows = _r_obj_createarray (sizeof (INT), 0x10, NULL);
+
+	while ((item_id = _r_listview_getnextselected (hwnd, listview_id, item_id)) != INT_ERROR)
 	{
-		while ((item_id = _r_listview_getnextselected (hwnd, tab_context->listview_id, item_id)) != INT_ERROR)
+		id_code = _app_listview_getitemcontext (hwnd, listview_id, item_id);
+
+		if (is_app)
 		{
-			hash_code = (ULONG)_app_listview_getitemcontext (hwnd, tab_context->listview_id, item_id);
-			ptr_app = _app_getappitem (hash_code);
+			ptr_app = _app_getappitem ((ULONG)id_code);
 
 			if (!ptr_app)
 				continue;
 
-			if (ptr_app->is_enabled != new_val)
-			{
-				if (!new_val)
-				{
-					_app_timer_reset (hwnd, ptr_app, TRUE);
-				}
-				else
-				{
-					if (_app_istimerset (ptr_app))
-						_app_timer_reset (NULL, ptr_app, FALSE);
-
-					_app_notify_freeobject (NULL, ptr_app);
-				}
-
-				ptr_app->is_enabled = new_val;
-
-				_app_listview_lock (hwnd, tab_context->listview_id);
-				_app_setappiteminfo (hwnd, tab_context->listview_id, item_id, ptr_app);
-				_app_listview_unlock (hwnd, tab_context->listview_id);
-
-				_r_obj_addlistitem (rules, ptr_app, NULL);
-
-				is_changed = TRUE;
-
-				// do not reset reference counter
-			}
-			else
+			if (ptr_app->is_enabled == is_enabled)
 			{
 				_r_obj_dereference (ptr_app);
+				continue;
 			}
-		}
 
-		if (is_changed && _wfp_isfiltersinstalled ())
-			_wfp_createappfilters (_wfp_getenginehandle (), rules, DBG_ARG, FALSE);
-	}
-	else if (tab_context->listview_id >= IDC_RULES_BLOCKLIST && tab_context->listview_id <= IDC_RULES_CUSTOM)
-	{
-		while ((item_id = _r_listview_getnextselected (hwnd, tab_context->listview_id, item_id)) != INT_ERROR)
+			_r_obj_addlistitem (items, ptr_app, NULL);
+		}
+		else
 		{
-			hash_code = (ULONG)_app_listview_getitemcontext (hwnd, tab_context->listview_id, item_id);
-			ptr_rule = _app_getrulebyid (hash_code);
+			ptr_rule = _app_getrulebyid (id_code);
 
 			if (!ptr_rule)
 				continue;
 
-			if (ptr_rule->is_enabled != new_val)
-			{
-				_app_ruleenable (ptr_rule, new_val, TRUE);
-
-				_app_listview_lock (hwnd, tab_context->listview_id);
-				_app_setruleiteminfo (hwnd, tab_context->listview_id, item_id, ptr_rule, TRUE);
-				_app_listview_unlock (hwnd, tab_context->listview_id);
-
-				_r_obj_addlistitem (rules, ptr_rule, NULL);
-
-				is_changed = TRUE;
-
-				// do not reset reference counter
-			}
-			else
+			if (ptr_rule->is_enabled == is_enabled)
 			{
 				_r_obj_dereference (ptr_rule);
+				continue;
 			}
+
+			_r_obj_addlistitem (items, ptr_rule, NULL);
 		}
 
-		if (is_changed && _wfp_isfiltersinstalled ())
-			_wfp_createrulefilters (_wfp_getenginehandle (), rules, DBG_ARG, FALSE);
+		_r_obj_addarrayitem (rows, &item_id, NULL);
 	}
 
-	if (is_changed)
+	if (!_r_obj_isempty2 (items))
 	{
-		_app_listview_updateby_id (hwnd, tab_context->listview_id, PR_UPDATE_FORCE);
+		is_changed = _app_setcheckeditems (items, is_app, is_enabled);
+		_app_listview_lock (hwnd, listview_id);
 
-		_app_profile_save (hwnd);
+		for (ULONG_PTR i = 0; i < _r_obj_getlistsize (items); i++)
+		{
+			item_id = *(PINT)_r_obj_getarrayitem (rows, i);
+
+			if (is_app)
+				_app_setappiteminfo (hwnd, listview_id, item_id, (PITEM_APP)_r_obj_getlistitem (items, i));
+			else
+				_app_setruleiteminfo (hwnd, listview_id, item_id, (PITEM_RULE)_r_obj_getlistitem (items, i), TRUE);
+		}
+
+		_app_listview_unlock (hwnd, listview_id);
+
+		if (is_changed)
+		{
+			_app_listview_updateby_id (hwnd, listview_id, PR_UPDATE_FORCE);
+			_app_profile_save (hwnd);
+		}
 	}
 
-	_r_obj_dereference (rules);
+	_r_obj_dereference (rows);
+	_r_obj_dereference (items);
 }
 
 VOID _app_command_delete (
@@ -2290,7 +2287,21 @@ VOID _app_command_delete (
 			if (!ptr_rule)
 				continue;
 
-			if (!ptr_rule->is_readonly && (!_wfp_isfiltersinstalled () || _wfp_destroyfilters_array (_wfp_getenginehandle (), ptr_rule->guids, DBG_ARG)))
+			BOOLEAN is_removed = FALSE;
+
+			_r_queuedlock_acquireexclusive (&lock_transaction);
+
+			if (!ptr_rule->is_readonly && (!_wfp_isfiltersinstalled () || _wfp_destroyfilters_array (_wfp_getenginehandle (), ptr_rule->guids, DBG_ARG, TRUE)))
+			{
+				_r_queuedlock_acquireexclusive (&lock_rules);
+				_r_obj_setlistitem (rules_list, rule_idx, NULL);
+				_r_queuedlock_releaseexclusive (&lock_rules);
+				is_removed = TRUE;
+			}
+
+			_r_queuedlock_releaseexclusive (&lock_transaction);
+
+			if (is_removed)
 			{
 				apps_checker = _r_obj_createhashtable (sizeof (SHORT), 0x10, NULL);
 
@@ -2303,10 +2314,6 @@ VOID _app_command_delete (
 
 				_r_listview_deleteitem (hwnd, tab_context->listview_id, i);
 
-
-				_r_queuedlock_acquireexclusive (&lock_rules);
-				_r_obj_setlistitem (rules_list, rule_idx, NULL);
-				_r_queuedlock_releaseexclusive (&lock_rules);
 
 				enum_key = 0;
 
@@ -2375,6 +2382,9 @@ VOID _app_command_disable (
 	{
 		app_hash = _app_listview_getappcontext (hwnd, tab_context->listview_id, item_id);
 
+		if (ctrl_id == IDM_DISABLEREMOVAL && _app_isdisabledremoval (app_hash))
+			continue;
+
 		ptr_app = _app_getappitem (app_hash);
 
 		if (!ptr_app)
@@ -2389,9 +2399,6 @@ VOID _app_command_disable (
 		}
 		else if (ctrl_id == IDM_DISABLEREMOVAL)
 		{
-			if (_app_isdisabledremoval (app_hash))
-				continue;
-
 			if (new_val == INT_ERROR)
 				new_val = !ptr_app->is_undeletable;
 
@@ -2572,9 +2579,7 @@ VOID _app_command_openeditor (
 	context = _app_editor_createwindow (hwnd, ptr_rule, 0, TRUE, SIZE_MAX);
 	if (context)
 	{
-		_r_queuedlock_acquireexclusive (&lock_rules);
-		_r_obj_addlistitem (rules_list, _r_obj_reference (ptr_rule), &id_code);
-		_r_queuedlock_releaseexclusive (&lock_rules);
+		id_code = _app_publishrule (ptr_rule);
 
 		if (id_code != SIZE_MAX)
 		{
@@ -2629,6 +2634,7 @@ VOID _app_command_properties (
 			if (context)
 			{
 				_app_listview_updateitemby_param (hwnd, hash_code, TRUE);
+				_app_search_applyfilter (hwnd, tab_context->listview_id, config.search_string);
 				_app_listview_updateby_id (hwnd, tab_context->listview_id, 0);
 				_app_editor_deletewindow (context);
 
@@ -2654,6 +2660,7 @@ VOID _app_command_properties (
 			if (context)
 			{
 				_app_listview_updateitemby_param (hwnd, hash_code, FALSE);
+				_app_search_applyfilter (hwnd, tab_context->listview_id, config.search_string);
 				_app_listview_updateby_id (hwnd, tab_context->listview_id, 0);
 				_app_editor_deletewindow (context);
 
