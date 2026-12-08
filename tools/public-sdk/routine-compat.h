@@ -352,8 +352,20 @@ static inline NTSTATUS sw_compat_createthread (PHANDLE output, HANDLE process, S
 #define _r_str_toulong(input) _r_str_toulong ((PR_STRINGREF)(input))
 #define _r_str_versioncompare(left, right) _r_str_versioncompare ((PR_STRINGREF)(left), (PR_STRINGREF)(right))
 #define _r_menu_setitemtext(menu, id, position, text) _r_menu_setitemtext (menu, id, position, (LPWSTR)(text))
-#define _r_toolbar_setbutton(hwnd, id, command, text, style, state, image)                                             \
-	_r_toolbar_setbutton (hwnd, id, command, (LPWSTR)(text), style, state, image)
+static inline BOOLEAN sw_compat_settoolbarbutton (
+	_In_ HWND hwnd,
+	_In_opt_ INT ctrl_id,
+	_In_ UINT_PTR command_id,
+	_In_opt_ LPCWSTR text,
+	_In_opt_ INT style,
+	_In_opt_ INT state,
+	_In_ INT image_id
+)
+{
+	// The public SDK skips the image field when passed I_IMAGENONE.
+	return _r_toolbar_setbutton (hwnd, ctrl_id, command_id, (LPWSTR)text, style, state, image_id == I_DEFAULT ? I_IMAGENONE : image_id);
+}
+#define _r_toolbar_setbutton sw_compat_settoolbarbutton
 
 static inline VOID sw_compat_dialogpath (PR_FILE_DIALOG dialog, PCR_STRINGREF path)
 {
