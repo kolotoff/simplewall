@@ -14,6 +14,11 @@
 #define DAEMON L"\\.codex\\packages\\app-server-daemon\\releases\\"
 #define TARGET L"9.25.0-x86_64-pc-windows-msvc"
 #define IDE L"\\Common7\\IDE\\devenv.exe"
+#define BRIDGE L"\\Programs\\AgentBridgeCodexCLI\\"
+#define VENDOR L"\\package\\vendor\\x86_64-pc-windows-msvc"
+#define NPM_ROOT L"\\Programs\\CodexNpmCLI\\packages\\node_modules\\@openai\\"
+#define NPM_VENDOR L"\\node_modules\\@openai\\codex-win32-x64\\vendor\\x86_64-pc-windows-msvc"
+#define SETUP_SERVICE L"\\resources\\app\\ServiceHub\\Services\\Microsoft.VisualStudio.Setup.Service"
 
 static ULONG failures;
 static ULONG checks;
@@ -74,12 +79,14 @@ static VOID check_layouts (
 	_In_ LPCWSTR temp
 )
 {
-	LPWSTR profile = NULL, programs = NULL;
+	LPWSTR profile = NULL, programs = NULL, local = NULL;
 
 	if (FAILED (SHGetKnownFolderPath (&FOLDERID_Profile, KF_FLAG_DONT_VERIFY, NULL, &profile)) ||
+		FAILED (SHGetKnownFolderPath (&FOLDERID_LocalAppData, KF_FLAG_DONT_VERIFY, NULL, &local)) ||
 		FAILED (SHGetKnownFolderPath (&FOLDERID_ProgramFiles, KF_FLAG_DONT_VERIFY, NULL, &programs)))
 	{
 		EXPECT (FALSE, L"Known folders");
+		CoTaskMemFree (local);
 		CoTaskMemFree (profile);
 		CoTaskMemFree (programs);
 		return;
@@ -97,6 +104,15 @@ static VOID check_layouts (
 	check_scope (profile, RELEASE TARGET L"\\codex-resources\\voice\\bin\\codex-voice-host.exe", PRODUCT_HELPERS);
 	check_scope (profile, DAEMON TARGET L"\\codex-resources\\codex-command-runner.exe", PRODUCT_HELPERS);
 	check_scope (profile, DAEMON TARGET L"\\codex-resources\\other.exe", 0);
+	check_scope (local, BRIDGE L"1.20.300" VENDOR L"\\bin\\codex.exe", PRODUCT_CLI);
+	check_scope (local, BRIDGE L"2.0.0" VENDOR L"\\codex-resources\\codex-command-runner.exe", PRODUCT_HELPERS);
+	check_scope (local, BRIDGE L"current" VENDOR L"\\bin\\codex.exe", 0);
+	check_scope (local, BRIDGE L"1.2.3-beta" VENDOR L"\\bin\\codex.exe", 0);
+	check_scope (local, BRIDGE L"1.2.3\\other" VENDOR L"\\bin\\codex.exe", 0);
+	check_scope (local, BRIDGE L"1.2.3" VENDOR L"\\codex-path\\rg.exe", 0);
+	check_scope (local, NPM_ROOT L"codex" NPM_VENDOR L"\\codex-resources\\voice\\bin\\codex-voice-host.exe", PRODUCT_HELPERS);
+	check_scope (local, NPM_ROOT L".codex-old" NPM_VENDOR L"\\codex-resources\\codex-command-runner.exe", 0);
+	check_scope (local, NPM_ROOT L"codex" NPM_VENDOR L"\\codex-resources\\node.exe", 0);
 	check_scope (programs, L"\\Microsoft Visual Studio\\18\\Community" IDE, PRODUCT_VS);
 	check_scope (programs, L"\\Microsoft Visual Studio\\18\\Community\\VC\\Tools\\MSVC\\16.4.123\\bin\\Hostx64\\x64\\vctip.exe", PRODUCT_VS);
 	check_scope (programs, L"\\Microsoft Visual Studio\\18\\Community\\VC\\Tools\\MSVC\\other\\bin\\Hostx64\\x64\\vctip.exe", 0);
@@ -105,12 +121,18 @@ static VOID check_layouts (
 	check_scope (programs, L"\\Microsoft Visual Studio\\18\\Other" IDE, 0);
 	check_scope (programs, L"\\Microsoft Visual Studio\\18\\..\\18\\Community" IDE, 0);
 	check_scope (programs, L"\\Microsoft Visual Studio\\Installer\\setup.exe", PRODUCT_VS_UPDATER);
+	check_scope (programs, L"\\Microsoft Visual Studio\\Installer\\resources\\app\\layout\\setup.exe", PRODUCT_VS_UPDATER);
+	check_scope (programs, L"\\Microsoft Visual Studio\\Installer" SETUP_SERVICE L"\\VsixInstaller\\VSIXAutoUpdate.exe", PRODUCT_VS_UPDATER);
+	check_scope (programs, L"\\Microsoft Visual Studio\\Installer\\VSIXAutoUpdate.exe", 0);
+	check_scope (temp, L"\\fixture1.tmp" SETUP_SERVICE L"\\VSIXAutoUpdate.exe", 0);
+	check_scope (temp, L"\\fixture1.tmp\\resources\\app\\layout\\setup.exe", 0);
 	check_scope (temp, L"\\fixture1.tmp\\setup.exe", 0);
 	check_scope (temp, L"\\fixture1.tmp\\BackgroundDownload.exe", 0);
 	check_scope (temp, L"\\other" DOWNLOAD, 0);
 	check_scope (temp, L"\\fixture1.tmp\\..\\fixture1.tmp" DOWNLOAD, 0);
 
 	CoTaskMemFree (profile);
+	CoTaskMemFree (local);
 	CoTaskMemFree (programs);
 }
 
@@ -157,6 +179,9 @@ static VOID check_installed (
 		expect_installed (paths, package->buffer, L"\\app\\Codex.exe", PRODUCT_DESKTOP);
 		expect_installed (paths, package->buffer, L"\\app\\ChatGPT.exe", PRODUCT_DESKTOP);
 		expect_installed (paths, package->buffer, L"\\app\\resources\\codex.exe", PRODUCT_CLI);
+		expect_installed (paths, package->buffer, L"\\app\\resources\\cua_node\\bin\\node_modules\\@oai\\sky\\bin\\windows\\codex-computer-use.exe", PRODUCT_HELPERS);
+		check_scope (package->buffer, L"\\app\\resources\\cua_node\\bin\\node_modules\\@oai\\other\\bin\\windows\\codex-computer-use.exe", 0);
+		check_scope (package->buffer, L"\\app\\resources\\cua_node\\bin\\node.exe", 0);
 		_r_obj_dereference (package);
 	}
 

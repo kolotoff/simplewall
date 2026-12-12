@@ -13,12 +13,16 @@
 #define SOURCE_INSTALLER 0x20
 #define SOURCE_TEMP 0x40
 #define SOURCE_MSVC 0x80
+#define SOURCE_AGENTBRIDGE 0x100
+#define SOURCE_CLI (SOURCE_STANDALONE | SOURCE_NPM | SOURCE_AGENTBRIDGE)
 #define VS_TOOLSETS L"\\VC\\Tools\\MSVC"
 
 #define CODEX_X64 L"x86_64-pc-windows-msvc"
 #define CODEX_ARM64 L"aarch64-pc-windows-msvc"
 #define VS_EXTENSIBILITY L"\\Common7\\ServiceHub\\Hosts\\ServiceHub.Host.Extensibility.amd64"
-#define VS_DOWNLOAD L"\\resources\\app\\ServiceHub\\Services\\Microsoft.VisualStudio.Setup.Service\\BackgroundDownload.exe"
+#define VS_SETUP_SERVICE L"\\resources\\app\\ServiceHub\\Services\\Microsoft.VisualStudio.Setup.Service"
+#define VS_DOWNLOAD VS_SETUP_SERVICE L"\\BackgroundDownload.exe"
+#define CODEX_CUA L"\\app\\resources\\cua_node\\bin\\node_modules\\@oai"
 
 typedef struct _PRODUCT_LOCATION
 {
@@ -39,6 +43,7 @@ typedef struct _PRODUCT_FILE
 
 static LPCWSTR const default_variants[] = {L"", NULL};
 static LPCWSTR const vs_editions[] = {L"\\Community", L"\\Professional", L"\\Enterprise", L"\\Preview", NULL};
+static LPCWSTR const agentbridge_variants[] = {L"\\package\\vendor\\" CODEX_X64, L"\\package\\vendor\\" CODEX_ARM64, NULL};
 
 static LPCWSTR const npm_variants[] =
 {
@@ -59,6 +64,7 @@ static const PRODUCT_LOCATION product_locations[] =
 	{SOURCE_NPM, &FOLDERID_LocalAppData, L"\\Programs\\CodexNpmCLI\\packages\\node_modules\\@openai", NULL, npm_variants},
 	{SOURCE_NPM, &FOLDERID_RoamingAppData, L"\\npm\\node_modules\\@openai", NULL, npm_variants},
 	{SOURCE_NPM, &FOLDERID_ProgramFiles, L"\\nodejs\\node_modules\\@openai", NULL, npm_variants},
+	{SOURCE_AGENTBRIDGE, &FOLDERID_LocalAppData, L"\\Programs\\AgentBridgeCodexCLI", L"\\*.*.*", agentbridge_variants},
 	{SOURCE_VS, &FOLDERID_ProgramFiles, L"\\Microsoft Visual Studio", L"\\*", vs_editions},
 	{SOURCE_VS, &FOLDERID_ProgramFilesX86, L"\\Microsoft Visual Studio", L"\\*", vs_editions},
 	{SOURCE_INSTALLER, &FOLDERID_ProgramFilesX86, L"\\Microsoft Visual Studio\\Installer", NULL, default_variants},
@@ -72,18 +78,21 @@ static const PRODUCT_FILE product_files[] =
 	{SOURCE_PACKAGE, PRODUCT_DESKTOP, L"\\app\\Codex.exe", NULL},
 	{SOURCE_PACKAGE, PRODUCT_CLI, L"\\app\\resources\\codex.exe", NULL},
 	{SOURCE_PACKAGE, PRODUCT_HELPERS, L"\\app\\resources\\cua_node\\bin\\node_repl.exe", NULL},
+	{SOURCE_PACKAGE, PRODUCT_HELPERS, CODEX_CUA L"\\cua\\bin\\windows\\codex-computer-use.exe", NULL},
+	{SOURCE_PACKAGE, PRODUCT_HELPERS, CODEX_CUA L"\\sky\\bin\\windows\\codex-computer-use.exe", NULL},
+	{SOURCE_PACKAGE, PRODUCT_HELPERS, CODEX_CUA L"\\sky\\bin\\windows\\swift\\x64\\codex-computer-use-swift.exe", NULL},
 	{SOURCE_PACKAGE, PRODUCT_HELPERS, L"\\app\\resources\\codex-code-mode-host.exe", NULL},
 	{SOURCE_PACKAGE, PRODUCT_HELPERS, L"\\app\\resources\\codex-command-runner.exe", NULL},
 	{SOURCE_PACKAGE, PRODUCT_HELPERS, L"\\app\\resources\\codex-windows-sandbox-setup.exe", NULL},
 	{SOURCE_PACKAGE, PRODUCT_HELPERS, L"\\app\\resources\\codex-windows-sandbox-service.exe", NULL},
-	{SOURCE_STANDALONE | SOURCE_DAEMON, PRODUCT_HELPERS, L"\\codex-resources\\codex-command-runner.exe", NULL},
-	{SOURCE_STANDALONE | SOURCE_DAEMON, PRODUCT_HELPERS, L"\\codex-resources\\codex-windows-sandbox-setup.exe", NULL},
-	{SOURCE_STANDALONE | SOURCE_DAEMON, PRODUCT_HELPERS, L"\\codex-resources\\voice\\bin\\codex-voice-host.exe", NULL},
 	{SOURCE_PACKAGE, PRODUCT_HELPERS, L"\\app\\resources\\codex-exec-server.exe", NULL},
-	{SOURCE_STANDALONE | SOURCE_NPM, PRODUCT_CLI, L"\\bin\\codex.exe", NULL},
+	{SOURCE_CLI, PRODUCT_CLI, L"\\bin\\codex.exe", NULL},
 	{SOURCE_DAEMON, PRODUCT_DAEMON, L"\\bin\\codex.exe", NULL},
-	{SOURCE_STANDALONE | SOURCE_DAEMON | SOURCE_NPM, PRODUCT_HELPERS, L"\\bin\\codex-code-mode-host.exe", NULL},
-	{SOURCE_STANDALONE | SOURCE_DAEMON | SOURCE_NPM, PRODUCT_HELPERS, L"\\bin\\codex-exec-server.exe", NULL},
+	{SOURCE_CLI | SOURCE_DAEMON, PRODUCT_HELPERS, L"\\bin\\codex-code-mode-host.exe", NULL},
+	{SOURCE_CLI | SOURCE_DAEMON, PRODUCT_HELPERS, L"\\bin\\codex-exec-server.exe", NULL},
+	{SOURCE_CLI | SOURCE_DAEMON, PRODUCT_HELPERS, L"\\codex-resources\\codex-command-runner.exe", NULL},
+	{SOURCE_CLI | SOURCE_DAEMON, PRODUCT_HELPERS, L"\\codex-resources\\codex-windows-sandbox-setup.exe", NULL},
+	{SOURCE_CLI | SOURCE_DAEMON, PRODUCT_HELPERS, L"\\codex-resources\\voice\\bin\\codex-voice-host.exe", NULL},
 	{SOURCE_MSVC, PRODUCT_VS, L"\\bin\\Hostx64\\x64\\vctip.exe", L"VCTIP.exe"},
 	{SOURCE_MSVC, PRODUCT_VS, L"\\bin\\Hostx64\\x86\\vctip.exe", L"VCTIP.exe"},
 	{SOURCE_MSVC, PRODUCT_VS, L"\\bin\\Hostx86\\x64\\vctip.exe", L"VCTIP.exe"},
@@ -100,6 +109,12 @@ static const PRODUCT_FILE product_files[] =
 	{SOURCE_INSTALLER, PRODUCT_VS_UPDATER, L"\\vs_installer.windows.exe", L"vs_installer.windows.exe"},
 	{SOURCE_INSTALLER, PRODUCT_VS_UPDATER, L"\\vs_installershell.exe", L"vs_installer.exe"},
 	{SOURCE_INSTALLER, PRODUCT_VS_UPDATER, L"\\setup.exe", L"setup.exe"},
+	{SOURCE_INSTALLER, PRODUCT_VS_UPDATER, L"\\vs_layout.exe", L"vs_layout.exe"},
+	{SOURCE_INSTALLER, PRODUCT_VS_UPDATER, L"\\resources\\app\\layout\\setup.exe", L"Setup.exe"},
+	{SOURCE_INSTALLER, PRODUCT_VS_UPDATER, VS_SETUP_SERVICE L"\\VSIXAutoUpdate.exe", L"VSIXAutoUpdate.exe"},
+	{SOURCE_INSTALLER, PRODUCT_VS_UPDATER, VS_SETUP_SERVICE L"\\VSIXInstaller.exe", L"VSIXInstaller.exe"},
+	{SOURCE_INSTALLER, PRODUCT_VS_UPDATER, VS_SETUP_SERVICE L"\\VsixInstaller\\VSIXAutoUpdate.exe", L"VSIXAutoUpdate.exe"},
+	{SOURCE_INSTALLER, PRODUCT_VS_UPDATER, VS_SETUP_SERVICE L"\\VsixInstaller\\VSIXInstaller.exe", L"VSIXInstaller.exe"},
 	{SOURCE_INSTALLER | SOURCE_TEMP, PRODUCT_VS_UPDATER, VS_DOWNLOAD, L"BackgroundDownload.exe"}
 };
 
@@ -200,7 +215,7 @@ static BOOLEAN _app_product_isdirectoryname (
 		return TRUE;
 	}
 
-	// MSVC toolsets use a numeric three-part version.
+	// MSVC toolsets and AgentBridge use a numeric three-part version.
 	// Standalone and daemon releases are version-target, e.g.
 	// 0.177.1-x86_64-pc-windows-msvc.
 	for (ULONG part = 0; part < 3; part++)
@@ -211,7 +226,7 @@ static BOOLEAN _app_product_isdirectoryname (
 		while (i < length && name[i] >= L'0' && name[i] <= L'9')
 			i++;
 
-		if (source == SOURCE_MSVC && part == 2)
+		if ((source == SOURCE_MSVC || source == SOURCE_AGENTBRIDGE) && part == 2)
 			return i == length;
 
 		if (i == length || name[i++] != (part == 2 ? L'-' : L'.'))
