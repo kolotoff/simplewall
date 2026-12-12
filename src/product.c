@@ -118,36 +118,67 @@ static const PRODUCT_FILE product_files[] =
 	{SOURCE_INSTALLER | SOURCE_TEMP, PRODUCT_VS_UPDATER, VS_DOWNLOAD, L"BackgroundDownload.exe"}
 };
 
+static VOID CALLBACK _app_product_resolvepackage (
+	_In_opt_ PTP_CALLBACK_INSTANCE instance,
+	_Inout_ PVOID context,
+	_In_opt_ PTP_WORK work
+)
+{
+	PR_STRING family, name;
+	HRESULT status;
+
+	UNREFERENCED_PARAMETER (instance);
+	UNREFERENCED_PARAMETER (work);
+
+	status = CoInitializeEx (NULL, COINIT_MULTITHREADED);
+
+	if (FAILED (status) && status != RPC_E_CHANGED_MODE)
+		return;
+
+	family = _r_obj_createstring (L"OpenAI.Codex_2p2nqsd0c76g0");
+	_app_uwp_getpackageinfo (family, TRUE, &name, (PR_STRING_PTR)context);
+	_r_obj_dereference (family);
+
+	if (name)
+		_r_obj_dereference (name);
+
+	if (SUCCEEDED (status))
+		CoUninitialize ();
+}
+
 _Ret_maybenull_
 static PR_STRING _app_product_getroot (
 	_In_ const PRODUCT_LOCATION *location
 )
 {
-	PR_STRING path = NULL, family, name;
+	PR_STRING path = NULL;
 	WCHAR buffer[MAX_PATH + 1];
 	ULONG length;
 	LPWSTR folder;
-	HRESULT status;
 
 	if (location->source == SOURCE_PACKAGE)
 	{
 		if (!_r_sys_isosversiongreaterorequal (WINDOWS_10))
 			return NULL;
 
-		status = CoInitializeEx (NULL, COINIT_MULTITHREADED);
+		// During cross-thread SendMessage, the UI apartment cannot make the
+		// outgoing COM call to PackageManager. Recheck registration on a
+		// separate worker, independent of the queue waiting for this decision.
+		if (InSendMessageEx (NULL) & ISMEX_SEND)
+		{
+			PTP_WORK work = CreateThreadpoolWork (&_app_product_resolvepackage, &path, NULL);
 
-		if (FAILED (status) && status != RPC_E_CHANGED_MODE)
-			return NULL;
+			if (!work)
+				return NULL;
 
-		family = _r_obj_createstring (L"OpenAI.Codex_2p2nqsd0c76g0");
-		_app_uwp_getpackageinfo (family, TRUE, &name, &path);
-		_r_obj_dereference (family);
-
-		if (name)
-			_r_obj_dereference (name);
-
-		if (SUCCEEDED (status))
-			CoUninitialize ();
+			SubmitThreadpoolWork (work);
+			WaitForThreadpoolWorkCallbacks (work, FALSE);
+			CloseThreadpoolWork (work);
+		}
+		else
+		{
+			_app_product_resolvepackage (NULL, &path, NULL);
+		}
 	}
 	else if (location->source == SOURCE_TEMP)
 	{

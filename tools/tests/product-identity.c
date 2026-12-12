@@ -276,11 +276,40 @@ static INT_PTR CALLBACK test_dialog (
 	_In_ LPARAM lparam
 )
 {
+	if (msg == WM_APP_PRODUCT_SCAN)
+	{
+		PR_LIST paths = (PR_LIST)lparam;
+		BOOLEAN temporary;
+
+		EXPECT (InSendMessageEx (NULL) & ISMEX_SEND, L"Cross-thread scan delivery");
+
+		for (ULONG_PTR i = 0; i < _r_obj_getlistsize (paths); i++)
+		{
+			PR_STRING path = _r_obj_getlistitem (paths, i);
+			EXPECT (_app_product_scope (path) == PRODUCT_DESKTOP, L"Registered package on UI thread");
+			EXPECT (_app_product_identify (path, &temporary) == PRODUCT_DESKTOP && !temporary, path->buffer);
+		}
+
+		SetWindowLongPtrW (hwnd, DWLP_MSGRESULT, TRUE);
+		return TRUE;
+	}
+
 	return FALSE;
 }
 
+static DWORD WINAPI send_scan (
+	_In_ LPVOID context
+)
+{
+	PR_LIST paths = _app_product_discover (PRODUCT_DESKTOP);
+	LRESULT delivered = SendMessageW ((HWND)context, WM_APP_PRODUCT_SCAN, 0, (LPARAM)paths);
+	_r_obj_dereference (paths);
+
+	return delivered ? 0 : 1;
+}
+
 // Load only the resources of the built image. The test process uses its own
-// empty window procedure and never executes simplewall's entry point.
+// dialog procedure and never executes simplewall's entry point.
 static VOID check_resources (
 	_In_ LPCWSTR image
 )
@@ -310,10 +339,27 @@ static VOID check_resources (
 
 	if (dialog)
 	{
+		HANDLE thread;
+		DWORD result;
+		MSG message;
+
 		for (INT id = IDC_PRODUCT_SCOPE; id <= IDC_PRODUCT_REVOKE; id++)
 			EXPECT (GetDlgItem (dialog, id) != NULL, L"Product dialog control");
 
 		EXPECT (GetDlgItem (dialog, IDOK) && GetDlgItem (dialog, IDCANCEL), L"Save and close controls");
+
+		thread = CreateThread (NULL, 0, &send_scan, dialog, 0, NULL);
+		EXPECT (thread != NULL, L"Scan worker");
+
+		if (thread)
+		{
+			while (MsgWaitForMultipleObjects (1, &thread, FALSE, INFINITE, QS_SENDMESSAGE) == WAIT_OBJECT_0 + 1)
+				PeekMessageW (&message, NULL, 0, 0, PM_NOREMOVE);
+
+			EXPECT (GetExitCodeThread (thread, &result) && !result, L"Scan delivered");
+			CloseHandle (thread);
+		}
+
 		DestroyWindow (dialog);
 	}
 
@@ -328,11 +374,16 @@ int wmain (int argc, wchar_t **argv)
 	PR_LIST paths;
 	PR_STRING fixture;
 
-	if ((argc != 3 && argc != 4) || FAILED (CoInitializeEx (NULL, COINIT_MULTITHREADED)))
+	if ((argc != 3 && argc != 4) || FAILED (CoInitializeEx (NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)))
+		return 2;
+
+	check_resources (argv[2]);
+	CoUninitialize ();
+
+	if (FAILED (CoInitializeEx (NULL, COINIT_MULTITHREADED)))
 		return 2;
 
 	check_layouts (argv[1]);
-	check_resources (argv[2]);
 
 	fixture = _r_obj_concatstrings (2, argv[1], L"\\fixture1.tmp" DOWNLOAD);
 	check_policy (fixture);
