@@ -56,6 +56,7 @@ BEGIN
 		MENUITEM " ", IDM_PURGE_TIMERS
 		MENUITEM SEPARATOR
 		MENUITEM " ", IDM_AUTORULES
+		MENUITEM " ", IDM_PRODUCT_PERMISSIONS
 		MENUITEM SEPARATOR
 		MENUITEM " ", IDM_LOGCLEAR
 		MENUITEM SEPARATOR
@@ -253,6 +254,28 @@ BEGIN
 	PUSHBUTTON		"", IDC_ALLOW_BTN, 114, 170, 82, 15, WS_TABSTOP | WS_CHILD | WS_VISIBLE | BS_SPLITBUTTON
 	PUSHBUTTON		"", IDC_BLOCK_BTN, 200, 170, 82, 15, WS_TABSTOP | WS_CHILD | WS_VISIBLE | BS_SPLITBUTTON
 	PUSHBUTTON		"", IDC_NEXT_BTN, 286, 170, 26, 15, WS_TABSTOP | WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | BS_ICON
+END
+
+IDD_PRODUCT_PERMISSIONS DIALOGEX 0, 0, 310, 226
+STYLE WS_POPUP | WS_SYSMENU | WS_CAPTION | DS_SHELLFONT | DS_MODALFRAME
+FONT 8, "Ms Shell Dlg"
+BEGIN
+	LTEXT			"", IDC_PRODUCT_SCOPE, 10, 9, 290, 28
+
+	GROUPBOX		"", IDC_PRODUCT_CODEX, 8, 39, 294, 76, WS_GROUP
+	AUTOCHECKBOX	"", IDC_PRODUCT_DESKTOP, 18, 51, 274, 14, WS_TABSTOP
+	AUTOCHECKBOX	"", IDC_PRODUCT_CLI, 18, 66, 274, 14, WS_TABSTOP
+	AUTOCHECKBOX	"", IDC_PRODUCT_DAEMON, 18, 81, 274, 14, WS_TABSTOP
+	AUTOCHECKBOX	"", IDC_PRODUCT_HELPERS, 18, 96, 274, 14, WS_TABSTOP
+
+	GROUPBOX		"", IDC_PRODUCT_VISUALSTUDIO, 8, 120, 294, 46, WS_GROUP
+	AUTOCHECKBOX	"", IDC_PRODUCT_VS, 18, 132, 274, 14, WS_TABSTOP
+	AUTOCHECKBOX	"", IDC_PRODUCT_VS_UPDATER, 18, 147, 274, 14, WS_TABSTOP
+
+	LTEXT			"", IDC_PRODUCT_REVOKE, 10, 173, 290, 26
+
+	DEFPUSHBUTTON	"", IDOK, 178, 202, 60, 16, WS_TABSTOP
+	PUSHBUTTON		"", IDCANCEL, 242, 202, 60, 16, WS_TABSTOP
 END
 
 IDD_EDITOR DIALOGEX 0, 0, 292, 224
@@ -874,6 +897,31 @@ BEGIN
 	IDS_AUTORULE_KIND_PUBLISHER "publisher"
 	IDS_AUTORULE_KIND_PATH "path"
 	IDS_EDITOR_STALE "The app or rule changed while the editor was open. Reopen it to continue."
+	IDS_PRODUCT_PERMISSIONS "Product permissions"
+	IDS_PRODUCT_ALLOW "Allow this product and future updates..."
+	IDS_PRODUCT_SCOPE "While simplewall runs, allow outbound connections for selected components and future updates. Only known executables with verified signatures qualify."
+	IDS_PRODUCT_CODEX "OpenAI Codex"
+	IDS_PRODUCT_DESKTOP "Desktop app"
+	IDS_PRODUCT_CLI "Command-line interface (CLI)"
+	IDS_PRODUCT_DAEMON "Background daemon"
+	IDS_PRODUCT_HELPERS "Verified helper programs"
+	IDS_PRODUCT_VISUALSTUDIO "Microsoft Visual Studio"
+	IDS_PRODUCT_VS "IDE and tools"
+	IDS_PRODUCT_VS_UPDATER "Installer and background updater (including temporary updater copies)"
+	IDS_PRODUCT_REVOKE "Clear a checkbox and save to revoke access granted here. Separate app permissions and rules stay in effect."
+	IDS_PRODUCT_UNVERIFIED "simplewall could not verify this file as a supported product component. No permissions were changed."
+	IDS_PRODUCT_ERROR "Could not save or apply product permissions. Review the error log and try again."
+	IDS_PRODUCT_PRESELECTED "%s (preselected for this request)"
+	IDS_PRODUCT_STALE "Product permissions changed while this window was open. Reopen it to review the latest permissions."
+	IDS_AUTO_PRODUCT "Verified product. Outbound access while simplewall is running."
+	IDS_AUTO_TEMP "Verified updater. Temporary outbound access."
+	IDS_AUTO_FAILED "The firewall could not install this permission."
+	IDS_AUTO_SKIPPED "A manual decision or custom rule takes priority."
+	IDS_AUTO_MISMATCH "The file did not pass product verification."
+	IDS_AUTO_UNMATCHED "No matching Auto-rule."
+	IDS_AUTO_PATH "Matched a folder Auto-rule."
+	IDS_AUTO_SIGNER "Matched a publisher Auto-rule."
+	IDS_AUTO_REVOKED "The generated permission was withdrawn."
 END
 
 //

@@ -59,63 +59,35 @@ BOOLEAN _app_notify_command (
 )
 {
 	PITEM_APP ptr_app;
-	PR_LIST rules;
-	HWND hmain;
-	ULONG app_hash;
+	HWND hmain = _r_app_gethwnd ();
 
-	app_hash = _app_notify_getapp_id (hwnd);
-	ptr_app = _app_getappitem (app_hash);
+	ptr_app = _app_getappitem (_app_notify_getapp_id (hwnd));
 
 	if (!ptr_app)
 		return FALSE;
 
-	hmain = _r_app_gethwnd ();
-
-	_app_notify_freeobject (hwnd, ptr_app);
-
-	rules = _r_obj_createlist (0x02, NULL);
-
 	if (button_id == IDC_ALLOW_BTN || button_id == IDC_BLOCK_BTN)
 	{
-		if (seconds <= 0 && _app_istimerset (ptr_app))
-			_app_timer_reset (NULL, ptr_app, FALSE);
-
-		ptr_app->is_enabled = (button_id == IDC_ALLOW_BTN);
-		ptr_app->is_silent = (button_id == IDC_BLOCK_BTN);
-
-		if (ptr_app->is_enabled && seconds > 0)
+		if (!_app_manual_decide (hmain, ptr_app, button_id == IDC_ALLOW_BTN, button_id == IDC_BLOCK_BTN, seconds))
 		{
-			_app_timer_set (hmain, ptr_app, seconds);
+			_r_obj_dereference (ptr_app);
+			_r_show_message (hwnd, MB_OK | MB_ICONERROR, NULL, _r_locale_getstring (IDS_AUTO_FAILED));
+			return FALSE;
 		}
-		else
-		{
-			if (hmain)
-				_app_listview_updateitemby_param (hmain, app_hash, TRUE);
-		}
-
-		_r_obj_addlistitem (rules, ptr_app, NULL);
-	}
-	else if (button_id == IDC_NEXT_BTN)
-	{
-		NOTHING;
 	}
 	else if (button_id == IDM_DISABLENOTIFICATIONS)
 	{
 		ptr_app->is_silent = TRUE;
 	}
 
-	ptr_app->last_notify = _r_unixtime_now (); // store last display time
-
-	if (!_r_obj_isempty2 (rules) && _wfp_isfiltersinstalled ())
-		_wfp_createappfilters (_wfp_getenginehandle (), rules, DBG_ARG, FALSE);
+	ptr_app->last_notify = _r_unixtime_now ();
+	_app_notify_freeobject (hwnd, ptr_app);
 
 	if (hmain)
 		_app_listview_updateby_id (hmain, ptr_app->type, PR_UPDATE_TYPE);
 
 	_r_obj_dereference (ptr_app);
-	_r_obj_dereference (rules);
-
-	_app_profile_save (hwnd);
+	_app_profile_save (hmain);
 
 	return TRUE;
 }
@@ -134,7 +106,7 @@ BOOLEAN _app_notify_addobject (
 
 	notification_timeout = _r_config_getlong64 (L"NotificationsTimeout", NOTIFY_TIMEOUT_DEFAULT, NULL);
 	current_time = _r_unixtime_now ();
-	if (ptr_app->is_silent || (notification_timeout > 0 && current_time - ptr_app->last_notify <= notification_timeout))
+	if (ptr_app->is_silent || _app_auto_covered (ptr_app, ptr_log) || (notification_timeout > 0 && current_time - ptr_app->last_notify <= notification_timeout))
 	{
 		_r_obj_dereference (ptr_app);
 		return FALSE;
@@ -1105,6 +1077,8 @@ INT_PTR CALLBACK NotificationProc (
 					else if (nmlp->idFrom == IDC_ALLOW_BTN)
 					{
 						_app_generate_timerscontrol (hsubmenu, context->app_hash);
+						if (ptr_log && ptr_log->is_default_block && ptr_log->direction == FWP_DIRECTION_OUTBOUND)
+							_app_product_addmenu (hsubmenu, context->app_hash);
 
 						// "allow everything from this publisher / folder"
 						_app_autorules_generatemenu (hsubmenu, context->app_hash, TRUE);
@@ -1379,6 +1353,26 @@ INT_PTR CALLBACK NotificationProc (
 				{
 					if (_r_ctrl_isenabled (hwnd, ctrl_id))
 						_app_notify_command (hwnd, ctrl_id, 0);
+
+					break;
+				}
+
+				case IDM_PRODUCT_ALLOW:
+				{
+					ULONG app_hash = _app_notify_getapp_id (hwnd);
+
+					if (app_hash && _app_product_dialog (hwnd, app_hash))
+					{
+						PITEM_APP app = _app_getappitem (app_hash);
+
+						if (app)
+						{
+							if (app->notification && _app_auto_covered (app, app->notification))
+								_app_notify_freeobject (NULL, app);
+
+							_r_obj_dereference (app);
+						}
+					}
 
 					break;
 				}

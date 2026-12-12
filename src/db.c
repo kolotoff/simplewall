@@ -242,6 +242,8 @@ VOID _app_db_parse_app (
 				_app_setappinfo (ptr_app, INFO_IS_SILENT, LongToPtr (_r_xml_getattribute_boolean (&db_info->xml_library, L"is_silent")));
 				_app_setappinfo (ptr_app, INFO_IS_UNDELETABLE, LongToPtr (_r_xml_getattribute_boolean (&db_info->xml_library, L"is_undeletable")));
 
+				ptr_app->manual_override = _r_xml_getattribute_boolean (&db_info->xml_library, L"manual_override");
+				ptr_app->auto_owner = _r_xml_getattribute_long64 (&db_info->xml_library, L"auto_owner");
 				timestamp = _r_xml_getattribute_long64 (&db_info->xml_library, L"timestamp");
 
 				if (timestamp)
@@ -533,6 +535,8 @@ VOID _app_db_parse_autorule (
 )
 {
 	PR_STRING publisher, path, action;
+	PITEM_AUTORULE rule = NULL;
+	LONG64 rule_id;
 	BOOLEAN is_allow;
 
 	publisher = _r_xml_getattribute_string (&db_info->xml_library, L"publisher");
@@ -543,12 +547,17 @@ VOID _app_db_parse_autorule (
 
 	if (!_r_obj_isstringempty (publisher))
 	{
-		_app_autorules_add (publisher, NULL, is_allow);
+		rule = _app_autorules_add (publisher, NULL, is_allow);
 	}
 	else if (!_r_obj_isstringempty (path))
 	{
-		_app_autorules_add (NULL, path, is_allow);
+		rule = _app_autorules_add (NULL, path, is_allow);
 	}
+
+	rule_id = _r_xml_getattribute_long64 (&db_info->xml_library, L"id");
+
+	if (rule && rule_id > 0)
+		rule->rule_id = rule_id;
 
 	if (publisher)
 		_r_obj_dereference (publisher);
@@ -845,6 +854,40 @@ NTSTATUS _app_db_decodebuffer (
 	return STATUS_SUCCESS;
 }
 
+// A separate versioned element cannot be mistaken for an unrestricted
+// publisher or path rule by an older reader.
+static VOID _app_db_parse_products (
+	_Inout_ PDB_INFORMATION db_info
+)
+{
+	ULONG mask = 0;
+
+	if (_r_xml_findchildbytagname (&db_info->xml_library, L"product_permissions") &&
+		_r_xml_getattribute_long (&db_info->xml_library, L"version") == 1 &&
+		_r_xml_enumchilditemsbytagname (&db_info->xml_library, L"selection"))
+		mask = (ULONG)_r_xml_getattribute_long (&db_info->xml_library, L"groups");
+
+	_app_product_loadmask (mask);
+}
+
+static VOID _app_db_save_products (
+	_Inout_ PDB_INFORMATION db_info
+)
+{
+	ULONG mask = _app_product_getmask ();
+
+	if (!mask)
+		return;
+
+	_r_xml_writewhitespace (&db_info->xml_library, L"\r\n\t");
+	_r_xml_writestartelement (&db_info->xml_library, L"product_permissions");
+	_r_xml_setattribute_long (&db_info->xml_library, L"version", 1);
+	_r_xml_writestartelement (&db_info->xml_library, L"selection");
+	_r_xml_setattribute_long (&db_info->xml_library, L"groups", mask);
+	_r_xml_writeendelement (&db_info->xml_library);
+	_r_xml_writeendelement (&db_info->xml_library);
+}
+
 BOOLEAN _app_db_parse (
 	_Inout_ PDB_INFORMATION db_info,
 	_In_ ENUM_TYPE_XML type
@@ -883,6 +926,8 @@ BOOLEAN _app_db_parse (
 					_app_db_parse_rule (db_info, DATA_RULE_USER);
 				}
 			}
+
+			_app_db_parse_products (db_info);
 
 			// load auto rules (publisher / path pattern)
 			if (_r_xml_findchildbytagname (&db_info->xml_library, L"autorules"))
@@ -1031,6 +1076,7 @@ NTSTATUS _app_db_savetofile (
 	_app_db_save_app (db_info);
 	_app_db_save_rule (db_info);
 	_app_db_save_ruleconfig (db_info);
+	_app_db_save_products (db_info);
 	_app_db_save_autorules (db_info);
 
 	_r_xml_writewhitespace (&db_info->xml_library, L"\r\n");
@@ -1098,6 +1144,11 @@ VOID _app_db_save_app (
 		if (_r_obj_isstringempty (ptr_app->original_path))
 			continue;
 
+		// Never serialize generated permits as ordinary, permanent path permissions.
+		if (ptr_app->product_mask && !ptr_app->is_silent && _r_obj_isstringempty (ptr_app->comment) &&
+			!_app_isapphaverule (ptr_app->app_hash, TRUE))
+			continue;
+
 		// do not save unused apps/uwp apps...
 		if (!_app_isappused (ptr_app) && (!is_keepunusedapps || (ptr_app->type == DATA_APP_SERVICE || ptr_app->type == DATA_APP_UWP)))
 		{
@@ -1152,8 +1203,14 @@ VOID _app_db_save_app (
 		if (ptr_app->is_silent)
 			_r_xml_setattribute_boolean (&db_info->xml_library, L"is_silent", !!ptr_app->is_silent);
 
-		if (ptr_app->is_enabled)
-			_r_xml_setattribute_boolean (&db_info->xml_library, L"is_enabled", !!ptr_app->is_enabled);
+		if (ptr_app->manual_override)
+			_r_xml_setattribute_boolean (&db_info->xml_library, L"manual_override", TRUE);
+
+		if (ptr_app->auto_owner)
+			_r_xml_setattribute_long64 (&db_info->xml_library, L"auto_owner", ptr_app->auto_owner);
+
+		if (ptr_app->is_enabled && !ptr_app->product_mask)
+			_r_xml_setattribute_boolean (&db_info->xml_library, L"is_enabled", TRUE);
 
 		_r_xml_writeendelement (&db_info->xml_library);
 	}
@@ -1285,6 +1342,7 @@ VOID _app_db_save_autorules (
 				_r_xml_setattribute (&db_info->xml_library, L"path", ptr_rule->path_pattern->buffer);
 			}
 
+			_r_xml_setattribute_long64 (&db_info->xml_library, L"id", ptr_rule->rule_id);
 			_r_xml_setattribute (&db_info->xml_library, L"action", ptr_rule->is_allow ? L"allow" : L"block");
 
 			_r_xml_writeendelement (&db_info->xml_library);

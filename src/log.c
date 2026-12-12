@@ -585,7 +585,8 @@ VOID CALLBACK _wfp_logcallback (
 	WCHAR buffer[0x80];
 	GUID layer_guid;
 	ULONG filter_weight = 0;
-	BOOLEAN is_myprovider = FALSE;
+	BOOLEAN is_myprovider = FALSE, is_default_block;
+	LONG64 event_sequence = _InterlockedIncrement64 (&log_event_sequence);
 	ULONG status;
 
 	if ((log->filter_id) == 0 || (log->layer_id) == 0)
@@ -662,6 +663,15 @@ VOID CALLBACK _wfp_logcallback (
 		if (IsEqualGUID (filter_ptr->providerKey, &GUID_WfpProvider))
 			is_myprovider = TRUE;
 	}
+
+	// Only the normal catch-all block represents a request to decide an app.
+	// System, blocklist, custom, boot-time and callout decisions stay independent.
+	is_default_block = is_myprovider && !log->is_allow && filter_weight == FWW_LOWEST &&
+		filter_ptr->action.type == FWP_ACTION_BLOCK && !(filter_ptr->flags & FWPM_FILTER_FLAG_BOOTTIME) &&
+		(IsEqualGUID (&layer_guid, &FWPM_LAYER_ALE_AUTH_CONNECT_V4) ||
+			IsEqualGUID (&layer_guid, &FWPM_LAYER_ALE_AUTH_CONNECT_V6) ||
+			IsEqualGUID (&layer_guid, &FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4) ||
+			IsEqualGUID (&layer_guid, &FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6));
 
 	FwpmFreeMemory0 ((PVOID_PTR)&filter_ptr);
 
@@ -782,6 +792,8 @@ VOID CALLBACK _wfp_logcallback (
 	ptr_log->filter_id = log->filter_id;
 
 	ptr_log->is_myprovider = is_myprovider;
+	ptr_log->is_default_block = is_default_block;
+	ptr_log->event_sequence = event_sequence;
 
 	ptr_log->filter_name = filter_name;
 	ptr_log->layer_name = layer_name;
@@ -1468,14 +1480,15 @@ VOID NTAPI _app_logthread (
 		ptr_app = _app_getappitem (ptr_log->app_hash);
 
 	// auto rules (publisher / path pattern) decide silently, without a notification
-	if (ptr_app && ptr_log->is_myprovider && !ptr_log->is_allow)
+	if (ptr_app && ptr_log->is_default_block)
 	{
-		if (_app_autorules_applytoapp (hwnd, ptr_app, TRUE))
-		{
-			is_autoruleapplied = TRUE;
+		// Serialize expensive signature checks for a burst. UI handlers never take this lock.
+		_r_queuedlock_acquireexclusive (&ptr_app->decision_lock);
+		is_autoruleapplied = _app_autorules_applytoapp (hwnd, ptr_app, TRUE, ptr_log);
+		_r_queuedlock_releaseexclusive (&ptr_app->decision_lock);
 
+		if (is_autoruleapplied && !ptr_app->product_mask)
 			_app_profile_save (hwnd);
-		}
 	}
 
 	is_notificationenabled = _r_config_getboolean (L"IsNotificationsEnabled", TRUE, NULL);

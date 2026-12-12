@@ -2094,6 +2094,8 @@ INT_PTR CALLBACK DlgProc (
 			_app_settab_id (hwnd, _r_config_getlong (L"CurrentTab", IDC_APPS_PROFILE, NULL));
 
 			_app_fileloggingenable (hwnd);
+			SetTimer (hwnd, TIMER_PRODUCT_SCAN, 10000, NULL);
+			_app_product_schedule (hwnd);
 
 			break;
 		}
@@ -2219,12 +2221,19 @@ INT_PTR CALLBACK DlgProc (
 		case WM_PACKAGE_CHANGED:
 		{
 			_app_package_refresh (hwnd, (ENUM_TYPE_DATA)wparam);
+			_app_product_schedule (hwnd);
 			return TRUE;
 		}
 
 		case WM_APP_MONITOR_UPDATE:
 		{
 			_app_filemonitor_update (hwnd);
+			return TRUE;
+		}
+
+		case WM_APP_PRODUCT_SCAN:
+		{
+			_app_product_scanresult (hwnd, (PVOID)lparam);
 			return TRUE;
 		}
 
@@ -2276,6 +2285,12 @@ INT_PTR CALLBACK DlgProc (
 
 		case WM_TIMER:
 		{
+			if (wparam == TIMER_PRODUCT_SCAN)
+			{
+				_app_product_schedule (hwnd);
+				return TRUE;
+			}
+
 			if (wparam != TIMER_WAIT_FOR_FILTERS)
 				break;
 
@@ -2327,6 +2342,8 @@ INT_PTR CALLBACK DlgProc (
 
 		case WM_DESTROY:
 		{
+			KillTimer (hwnd, TIMER_PRODUCT_SCAN);
+			_app_product_stop ();
 			_app_filemonitor_stop ();
 			_app_network_stop ();
 			_app_loginit (FALSE);
@@ -2937,6 +2954,12 @@ INT_PTR CALLBACK DlgProc (
 				case IDM_AUTORULES:
 				{
 					_app_autorules_showmanager (hwnd);
+					break;
+				}
+
+				case IDM_PRODUCT_PERMISSIONS:
+				{
+					_app_product_dialog (hwnd, 0);
 					break;
 				}
 

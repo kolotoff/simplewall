@@ -146,6 +146,7 @@ VOID _app_message_localize (
 		_r_menu_setitemtextformat (hmenu, IDM_PURGE_UNUSED, FALSE, L"%s\tCtrl+Shift+X", _r_locale_getstring (IDS_PURGE_UNUSED));
 		_r_menu_setitemtextformat (hmenu, IDM_PURGE_TIMERS, FALSE, L"%s\tCtrl+Shift+T", _r_locale_getstring (IDS_PURGE_TIMERS));
 		_r_menu_setitemtextformat (hmenu, IDM_AUTORULES, FALSE, L"%s...", _r_locale_getstring (IDS_AUTORULES));
+		_r_menu_setitemtextformat (hmenu, IDM_PRODUCT_PERMISSIONS, FALSE, L"%s...", _r_locale_getstring (IDS_PRODUCT_PERMISSIONS));
 		_r_menu_setitemtextformat (hmenu, IDM_LOGCLEAR, FALSE, L"%s\tCtrl+X", _r_locale_getstring (IDS_LOGCLEAR));
 		_r_menu_setitemtextformat (hmenu, IDM_REFRESH, FALSE, L"%s\tF5", _r_locale_getstring (IDS_REFRESH));
 
@@ -1836,7 +1837,6 @@ VOID _app_command_idtotimers (
 {
 	PITEM_TAB_CONTEXT tab_context;
 	PITEM_APP ptr_app;
-	PR_LIST rules;
 	ULONG_PTR timer_idx;
 	LONG64 seconds;
 	ULONG app_hash;
@@ -1852,8 +1852,6 @@ VOID _app_command_idtotimers (
 
 	if (_wfp_isfiltersinstalled ())
 	{
-		rules = _r_obj_createlist (0x10, &_r_obj_dereference);
-
 		while ((item_id = _r_listview_getnextselected (hwnd, tab_context->listview_id, item_id)) != INT_ERROR)
 		{
 			app_hash = _app_listview_getappcontext (hwnd, tab_context->listview_id, item_id);
@@ -1861,16 +1859,12 @@ VOID _app_command_idtotimers (
 
 			if (ptr_app)
 			{
-				_app_timer_set (hwnd, ptr_app, seconds);
+				if (!_app_manual_decide (hwnd, ptr_app, TRUE, !!ptr_app->is_silent, seconds))
+					_r_show_message (hwnd, MB_OK | MB_ICONERROR, NULL, _r_locale_getstring (IDS_AUTO_FAILED));
 
-				_r_obj_addlistitem (rules, ptr_app, NULL);
+				_r_obj_dereference (ptr_app);
 			}
 		}
-
-		if (!_r_obj_isempty2 (rules))
-			_wfp_createappfilters (_wfp_getenginehandle (), rules, DBG_ARG, FALSE);
-
-		_r_obj_dereference (rules);
 	}
 
 	_app_listview_updateby_id (hwnd, tab_context->listview_id, PR_UPDATE_FORCE);

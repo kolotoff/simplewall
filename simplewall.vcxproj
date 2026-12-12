@@ -389,6 +389,9 @@
     <ClCompile Include="src\network.c" />
     <ClCompile Include="src\notifications.c" />
     <ClCompile Include="src\packages.c" />
+    <ClCompile Include="src\product.c" />
+    <ClCompile Include="src\product_ui.c" />
+    <ClCompile Include="src\product_policy.c" />
     <ClCompile Include="src\profile.c" />
     <ClCompile Include="src\search.c" />
     <ClCompile Include="src\security.c" />
@@ -418,6 +421,8 @@
     <ClInclude Include="src\network.h" />
     <ClInclude Include="src\notifications.h" />
     <ClInclude Include="src\packages.h" />
+    <ClInclude Include="src\product.h" />
+    <ClInclude Include="src\product_ui.h" />
     <ClInclude Include="src\profile.h" />
     <ClInclude Include="src\resource.h" />
     <ClInclude Include="src\search.h" />

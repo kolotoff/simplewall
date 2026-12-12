@@ -21,6 +21,15 @@
     <ClCompile Include="src\wfp.c">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="src\product.c">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="src\product_ui.c">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="src\product_policy.c">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="src\profile.c">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -90,6 +99,12 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="src\wfp.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="src\product.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="src\product_ui.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="src\profile.h">

@@ -135,6 +135,14 @@ VOID _app_getfileicon (
 	_Inout_ PITEM_APP_INFO ptr_app_info
 );
 
+LONG _app_verifyfromfile (
+	_In_ ULONG union_choice,
+	_In_ PVOID union_data,
+	_In_ LPGUID action_id,
+	_In_opt_ PVOID policy_callback,
+	_Out_ PR_STRING_PTR signature_string
+);
+
 _Ret_maybenull_
 PR_STRING _app_getfilesignatureinfo (
 	_Inout_ PITEM_APP_INFO ptr_app_info,

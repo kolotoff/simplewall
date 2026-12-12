@@ -111,7 +111,12 @@ DECLSPEC_SELECTANY const LONG64 timer_array[] =
 #define WM_APP_AUTORULE_DECISION (WM_APP + 28)
 #define WM_APP_ADDRESS_RESOLVED (WM_APP + 29)
 
+#define WM_APP_PRODUCT_SCAN (WM_APP + 30)
+
 #define TIMER_WAIT_FOR_FILTERS 2
+#define TIMER_PRODUCT_SCAN 3
+
+DECLSPEC_SELECTANY volatile LONG64 log_event_sequence = 0;
 
 DECLSPEC_SELECTANY volatile LONG wfp_pending = 0;
 
@@ -126,6 +131,8 @@ DECLSPEC_SELECTANY volatile LONG wfp_pending = 0;
 #include "network.h"
 #include "notifications.h"
 #include "packages.h"
+#include "product.h"
+#include "product_ui.h"
 #include "profile.h"
 #include "search.h"
 #include "security.h"

@@ -269,6 +269,8 @@ typedef struct _ITEM_LOG
 
 	LONG64 timestamp;
 	UINT64 filter_id;
+	LONG64 event_sequence; // assigned before dispatch, independent of wall clock changes
+	BOOLEAN is_default_block;
 
 	ULONG app_hash;
 
@@ -318,6 +320,16 @@ typedef struct _ITEM_APP
 	// runtime only, not saved: signature already checked against auto rules
 	// (own byte, not a bitfield, because it is written from the log thread)
 	volatile BOOLEAN is_autorulechecked;
+	R_QUEUED_LOCK decision_lock; // log workers only, never held by the UI thread
+	LONG64 permit_sequence;
+	LONG64 auto_owner; // stable ID of the legacy Auto-rule that made this decision
+	ULONG product_mask; // runtime owner of a generated outbound grant, never a permanent app allow
+	BOOLEAN product_temporary;
+	BOOLEAN product_discovered;
+	BOOLEAN manual_override;
+	ULONGLONG product_expiry;
+	BY_HANDLE_FILE_INFORMATION product_file;
+	volatile LONG decision_reason;
 
 	struct
 	{
@@ -332,6 +344,7 @@ typedef struct _ITEM_APP
 // allow/block every app from one publisher (signature) or one path pattern
 typedef struct _ITEM_AUTORULE
 {
+	LONG64 rule_id;
 	PR_STRING publisher; // signer common name, e.g. "Google LLC"
 	PR_STRING path_pattern; // as saved in the profile (may contain %vars%)
 	PR_STRING path_expanded; // used for matching

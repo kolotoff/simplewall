@@ -42,6 +42,14 @@ ENUM_INSTALL_TYPE _wfp_issublayerinstalled (
 
 BOOLEAN _wfp_isfiltersinstalled ();
 
+BOOLEAN _wfp_clearproductfilters ();
+
+BOOLEAN _wfp_apphaspermit (
+	_In_ PITEM_APP ptr_app,
+	_In_ FWP_DIRECTION direction,
+	_In_ ADDRESS_FAMILY af
+);
+
 ENUM_INSTALL_TYPE _wfp_getinstalltype ();
 
 _Ret_maybenull_
@@ -118,7 +126,7 @@ BOOLEAN _wfp_createrulefilters (
 
 BOOLEAN _wfp_createappfilters (
 	_In_ HANDLE engine_handle,
-	_In_ PR_LIST rules,
+	_In_ PR_LIST apps,
 	_In_ LPCWSTR file_name,
 	_In_ ULONG line,
 	_In_ BOOLEAN is_intransact

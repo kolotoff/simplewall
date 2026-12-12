@@ -53,6 +53,17 @@ VOID _app_getapptooltipstring (
 		_r_obj_appendstringbuilder (buffer, SZ_CRLF);
 	}
 
+	if (ptr_app)
+	{
+		LONG reason = _InterlockedCompareExchange (&ptr_app->decision_reason, 0, 0);
+
+		if (reason)
+		{
+			_r_obj_appendstringbuilder (buffer, _r_locale_getstring (reason));
+			_r_obj_appendstringbuilder (buffer, SZ_CRLF);
+		}
+	}
+
 	// UDP accounting status
 	if (ptr_network && ptr_network->protocol == IPPROTO_UDP && (ptr_network->is_stats_initialized || _InterlockedCompareExchange (&ptr_network->traffic_error, 0, 0)))
 	{

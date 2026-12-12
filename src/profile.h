@@ -206,6 +206,14 @@ VOID _app_setruleiteminfo (
 	_In_ BOOLEAN include_apps
 );
 
+BOOLEAN _app_manual_decide (
+	_In_ HWND hwnd,
+	_Inout_ PITEM_APP ptr_app,
+	_In_ BOOLEAN enabled,
+	_In_ BOOLEAN silent,
+	_In_ LONG64 seconds
+);
+
 BOOLEAN _app_setcheckeditems (
 	_In_ PR_LIST items,
 	_In_ BOOLEAN is_app,
@@ -279,6 +287,60 @@ NTSTATUS _app_profile_reset (
 	_In_ HWND hwnd
 );
 
+// Managed outbound permissions. Only the group selection is durable.
+VOID _app_product_stop ();
+
+ULONG _app_product_getmask ();
+
+VOID _app_product_loadmask (
+	_In_ ULONG mask
+);
+
+BOOLEAN _app_product_setmask (
+	_In_ HWND hwnd,
+	_In_ ULONG mask,
+	_In_ ULONG app_hash
+);
+
+VOID _app_product_schedule (
+	_In_ HWND hwnd
+);
+
+VOID _app_product_scanresult (
+	_In_ HWND hwnd,
+	_In_ PVOID context
+);
+
+BOOLEAN _app_product_iscurrent (
+	_In_ PITEM_APP ptr_app
+);
+
+BOOLEAN _app_product_grant (
+	_In_ HWND hwnd,
+	_Inout_ PITEM_APP ptr_app,
+	_In_ ULONG group,
+	_In_ BOOLEAN is_temporary
+);
+
+BOOLEAN _app_product_revoke (
+	_In_ HWND hwnd,
+	_In_ ULONG groups,
+	_In_ LONG64 auto_owner
+);
+
+VOID _app_recordmanual (
+	_Inout_ PITEM_APP ptr_app
+);
+
+BOOLEAN _app_auto_eligible (
+	_In_ PITEM_APP ptr_app
+);
+
+BOOLEAN _app_auto_covered (
+	_In_ PITEM_APP ptr_app,
+	_In_ PITEM_LOG ptr_log
+);
+
 // auto rules
 
 VOID NTAPI _app_dereferenceautorule (
@@ -335,7 +397,8 @@ BOOLEAN _app_autorules_applydecision (
 BOOLEAN _app_autorules_applytoapp (
 	_In_opt_ HWND hwnd,
 	_In_ PITEM_APP ptr_app,
-	_In_ BOOLEAN is_allowsync
+	_In_ BOOLEAN is_allowsync,
+	_In_opt_ PITEM_LOG ptr_log
 );
 
 ULONG _app_autorules_countpending (

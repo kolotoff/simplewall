@@ -1,0 +1,453 @@
+// simplewall
+// Copyright (c) 2026 Henry++
+
+#include "global.h"
+
+// Consent is stored by product component. Generated WFP permits belong to a
+// dynamic session, never to the ordinary persistent executable allow list.
+static volatile LONG product_selection;
+static volatile LONG product_generation;
+static volatile LONG scan_pending;
+static volatile LONG product_stopping;
+
+VOID _app_product_stop ()
+{
+	_InterlockedExchange (&product_stopping, TRUE);
+	_InterlockedIncrement (&product_generation);
+}
+
+typedef struct _PRODUCT_SCAN
+{
+	LONG generation;
+	PR_LIST paths;
+} PRODUCT_SCAN, *PPRODUCT_SCAN;
+
+ULONG _app_product_getmask ()
+{
+	return (ULONG)_InterlockedCompareExchange (&product_selection, 0, 0);
+}
+
+VOID _app_product_loadmask (
+	_In_ ULONG mask
+)
+{
+	_InterlockedExchange (&product_selection, (mask & ~PRODUCT_ALL) ? 0 : (LONG)mask);
+	_InterlockedIncrement (&product_generation);
+}
+
+VOID _app_recordmanual (
+	_Inout_ PITEM_APP ptr_app
+)
+{
+	ptr_app->manual_override = TRUE;
+	ptr_app->product_mask = 0;
+	ptr_app->product_temporary = FALSE;
+	ptr_app->product_discovered = FALSE;
+	ptr_app->auto_owner = 0;
+	ptr_app->decision_reason = 0;
+	ptr_app->permit_sequence = ptr_app->is_enabled ? _InterlockedCompareExchange64 (&log_event_sequence, 0, 0) : 0;
+}
+
+BOOLEAN _app_auto_eligible (
+	_In_ PITEM_APP ptr_app
+)
+{
+	return ptr_app->type == DATA_APP_REGULAR && !ptr_app->manual_override && !ptr_app->is_enabled &&
+		!ptr_app->is_silent && !ptr_app->is_undeletable && !_app_istimerset (ptr_app) &&
+		!_app_isapphaverule (ptr_app->app_hash, TRUE);
+}
+
+// UI thread. A queued block may be stale, but an enabled checkbox is not
+// evidence that this app, direction and IP family have a committed permit.
+BOOLEAN _app_auto_covered (
+	_In_ PITEM_APP ptr_app,
+	_In_ PITEM_LOG ptr_log
+)
+{
+	return ptr_log->is_default_block && ptr_log->event_sequence > 0 &&
+		ptr_log->event_sequence <= ptr_app->permit_sequence && ptr_app->is_enabled &&
+		!ptr_app->is_haveerrors && ptr_app->app_hash == ptr_log->app_hash &&
+		ptr_app->original_path && ptr_log->path &&
+		_r_str_isequal (&ptr_app->original_path->sr, &ptr_log->path->sr, TRUE) &&
+		_wfp_apphaspermit (ptr_app, ptr_log->direction, ptr_log->af);
+}
+
+static BOOLEAN _app_product_filestamp (
+	_In_ PR_STRING path,
+	_Out_ BY_HANDLE_FILE_INFORMATION *stamp
+)
+{
+	HANDLE file;
+	BOOLEAN success;
+
+	file = CreateFileW (path->buffer, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_DELETE,
+		NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+
+	if (file == INVALID_HANDLE_VALUE)
+		return FALSE;
+
+	success = GetFileInformationByHandle (file, stamp) &&
+		!(stamp->dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT));
+
+	CloseHandle (file);
+
+	return success;
+}
+
+BOOLEAN _app_product_iscurrent (
+	_In_ PITEM_APP ptr_app
+)
+{
+	BY_HANDLE_FILE_INFORMATION stamp;
+	const BY_HANDLE_FILE_INFORMATION *saved = &ptr_app->product_file;
+
+	if (!(_app_product_getmask () & ptr_app->product_mask) ||
+		(ptr_app->product_temporary && _r_sys_gettickcount64 () >= ptr_app->product_expiry) ||
+		!_app_product_filestamp (ptr_app->original_path, &stamp))
+		return FALSE;
+
+	return saved->dwVolumeSerialNumber == stamp.dwVolumeSerialNumber &&
+		saved->nFileIndexHigh == stamp.nFileIndexHigh && saved->nFileIndexLow == stamp.nFileIndexLow &&
+		saved->nFileSizeHigh == stamp.nFileSizeHigh && saved->nFileSizeLow == stamp.nFileSizeLow &&
+		CompareFileTime (&saved->ftLastWriteTime, &stamp.ftLastWriteTime) == 0 &&
+		CompareFileTime (&saved->ftCreationTime, &stamp.ftCreationTime) == 0;
+}
+
+// A deny Auto-rule must win over a product permission, including on discovery.
+static BOOLEAN _app_product_denied (
+	_In_ PITEM_APP ptr_app,
+	_In_ ULONG group
+)
+{
+	PITEM_AUTORULE rule;
+	LPWSTR publisher = (group & PRODUCT_VS_MASK) ? PRODUCT_SIGNER_VS : PRODUCT_SIGNER_CODEX;
+	BOOLEAN denied = FALSE;
+
+	// The signer required by this group is checked again at filter creation.
+	// Inspect all denies, even when an earlier folder allow also matches.
+	_r_queuedlock_acquireshared (&lock_autorules);
+
+	for (ULONG_PTR i = 0; i < _r_obj_getlistsize (autorules_list); i++)
+	{
+		rule = _r_obj_getlistitem (autorules_list, i);
+
+		if (!rule || rule->is_allow)
+			continue;
+
+		if ((rule->publisher && _r_str_isequal2 (&rule->publisher->sr, publisher, TRUE)) ||
+			(rule->path_expanded && _r_str_match (ptr_app->real_path->buffer, rule->path_expanded->buffer, TRUE)))
+		{
+			denied = TRUE;
+			break;
+		}
+	}
+
+	_r_queuedlock_releaseshared (&lock_autorules);
+
+	return denied;
+}
+
+BOOLEAN _app_product_grant (
+	_In_ HWND hwnd,
+	_Inout_ PITEM_APP ptr_app,
+	_In_ ULONG group,
+	_In_ BOOLEAN is_temporary
+)
+{
+	PR_LIST apps;
+	BOOLEAN applied;
+
+	if (!(_app_product_getmask () & group) || !_app_auto_eligible (ptr_app) ||
+		!_wfp_isfiltersinstalled () || _app_product_denied (ptr_app, group))
+	{
+		ptr_app->decision_reason = IDS_AUTO_SKIPPED;
+		return FALSE;
+	}
+
+	_r_queuedlock_acquireexclusive (&lock_profile);
+	_r_queuedlock_acquireexclusive (&lock_transaction);
+
+	if (!_app_product_filestamp (ptr_app->original_path, &ptr_app->product_file))
+	{
+		ptr_app->decision_reason = IDS_AUTO_MISMATCH;
+		applied = FALSE;
+	}
+	else
+	{
+		ptr_app->product_mask = group;
+		ptr_app->product_temporary = is_temporary;
+		ptr_app->product_expiry = _r_sys_gettickcount64 () + 10 * 60 * 1000;
+		ptr_app->is_enabled = TRUE;
+
+		apps = _r_obj_createlist (1, NULL);
+		_r_obj_addlistitem (apps, ptr_app, NULL);
+		applied = _wfp_updatecheckeditems (_wfp_getenginehandle (), apps, TRUE) &&
+			!ptr_app->is_haveerrors && _r_obj_getarraysize (ptr_app->guids) == 2;
+		_r_obj_dereference (apps);
+
+		if (applied)
+		{
+			ptr_app->permit_sequence = _InterlockedCompareExchange64 (&log_event_sequence, 0, 0);
+			ptr_app->decision_reason = is_temporary ? IDS_AUTO_TEMP : IDS_AUTO_PRODUCT;
+		}
+		else
+		{
+			ptr_app->is_enabled = FALSE;
+			ptr_app->product_mask = 0;
+			ptr_app->product_temporary = FALSE;
+			ptr_app->decision_reason = IDS_AUTO_FAILED;
+		}
+	}
+
+	_r_queuedlock_releaseexclusive (&lock_transaction);
+	_r_queuedlock_releaseexclusive (&lock_profile);
+
+	_app_listview_updateitemby_param (hwnd, ptr_app->app_hash, TRUE);
+	_app_listview_updateby_id (hwnd, ptr_app->type, PR_UPDATE_TYPE);
+
+	return applied;
+}
+
+static PR_LIST _app_product_owned (
+	_In_ ULONG groups,
+	_In_ LONG64 auto_owner
+)
+{
+	PITEM_APP ptr_app = NULL;
+	ULONG_PTR key = 0;
+	PR_LIST apps = _r_obj_createlist (8, &_r_obj_dereference);
+
+	_r_queuedlock_acquireshared (&lock_apps);
+
+	while (_r_obj_enumhashtablepointer (apps_table, (PVOID_PTR)&ptr_app, NULL, &key))
+	{
+		if ((ptr_app->product_mask & groups) || (auto_owner && ptr_app->auto_owner == auto_owner))
+			_r_obj_addlistitem (apps, _r_obj_reference (ptr_app), NULL);
+	}
+
+	_r_queuedlock_releaseshared (&lock_apps);
+
+	return apps;
+}
+
+// UI thread. Never use generic deletion, which also removes custom rule membership.
+static BOOLEAN _app_product_withdraw (
+	_In_ HWND hwnd,
+	_In_ PR_LIST apps
+)
+{
+	PITEM_APP ptr_app;
+	BOOLEAN applied;
+
+	if (_r_obj_isempty2 (apps))
+		return TRUE;
+
+	_r_queuedlock_acquireexclusive (&lock_profile);
+	_r_queuedlock_acquireexclusive (&lock_transaction);
+
+	for (ULONG_PTR i = 0; i < _r_obj_getlistsize (apps); i++)
+	{
+		ptr_app = _r_obj_getlistitem (apps, i);
+		ptr_app->is_enabled = FALSE;
+	}
+
+	applied = _wfp_updatecheckeditems (_wfp_getenginehandle (), apps, TRUE);
+
+	for (ULONG_PTR i = 0; i < _r_obj_getlistsize (apps); i++)
+	{
+		ptr_app = _r_obj_getlistitem (apps, i);
+
+		if (!applied)
+		{
+			ptr_app->is_enabled = TRUE;
+			continue;
+		}
+
+		ptr_app->permit_sequence = 0;
+		ptr_app->product_mask = 0;
+		ptr_app->product_temporary = FALSE;
+		ptr_app->auto_owner = 0;
+		ptr_app->decision_reason = IDS_AUTO_REVOKED;
+	}
+
+	_r_queuedlock_releaseexclusive (&lock_transaction);
+	_r_queuedlock_releaseexclusive (&lock_profile);
+
+	if (!applied)
+		return FALSE;
+
+	for (ULONG_PTR i = 0; i < _r_obj_getlistsize (apps); i++)
+	{
+		ptr_app = _r_obj_getlistitem (apps, i);
+
+		if (ptr_app->product_discovered && !ptr_app->notification && !ptr_app->manual_override &&
+			_r_obj_isstringempty (ptr_app->comment) && !_app_isappused (ptr_app))
+		{
+			_r_queuedlock_acquireexclusive (&lock_apps);
+			_r_obj_removehashtableitem (apps_table, ptr_app->app_hash);
+			_r_queuedlock_releaseexclusive (&lock_apps);
+			_app_deleteappitem (hwnd, ptr_app->type, ptr_app->app_hash);
+		}
+		else
+		{
+			ptr_app->product_discovered = FALSE;
+			_app_listview_updateitemby_param (hwnd, ptr_app->app_hash, TRUE);
+		}
+	}
+
+	_app_listview_updateby_id (hwnd, DATA_APP_REGULAR, PR_UPDATE_TYPE);
+	return TRUE;
+}
+
+BOOLEAN _app_product_revoke (
+	_In_ HWND hwnd,
+	_In_ ULONG groups,
+	_In_ LONG64 auto_owner
+)
+{
+	PR_LIST apps;
+	BOOLEAN success;
+
+	apps = _app_product_owned (groups, auto_owner);
+	success = _app_product_withdraw (hwnd, apps);
+	_r_obj_dereference (apps);
+
+	return success;
+}
+
+// Refresh only known install layouts. A worker does the filesystem walk and
+// first signature check. Apply rechecks consent, app state and file identity.
+static VOID NTAPI _app_product_scan (
+	_In_ PVOID context
+)
+{
+	PRODUCT_SCAN scan = {0};
+	PR_STRING path;
+	PITEM_APP app;
+	BOOLEAN temporary, skip;
+	ULONG mask;
+	PR_LIST candidates;
+
+	scan.generation = _InterlockedCompareExchange (&product_generation, 0, 0);
+	if (_InterlockedCompareExchange (&product_stopping, 0, 0))
+	{
+		_InterlockedExchange (&scan_pending, 0);
+		return;
+	}
+
+	mask = _app_product_getmask ();
+	scan.paths = _r_obj_createlist (8, &_r_obj_dereference);
+	candidates = _app_product_discover (mask);
+
+	if (candidates)
+	{
+		for (ULONG_PTR i = 0; i < _r_obj_getlistsize (candidates); i++)
+		{
+			if (scan.generation != _InterlockedCompareExchange (&product_generation, 0, 0))
+				break;
+
+			path = _r_obj_getlistitem (candidates, i);
+			app = _app_getappitem (_r_str_gethash (&path->sr, TRUE));
+
+			if (app)
+			{
+				skip = !_app_auto_eligible (app);
+				_r_obj_dereference (app);
+
+				if (skip)
+					continue;
+			}
+
+			if (_app_product_identify (path, &temporary) & mask)
+				_r_obj_addlistitem (scan.paths, _r_obj_reference (path), NULL);
+		}
+
+		_r_obj_dereference (candidates);
+	}
+
+	if (scan.generation == _InterlockedCompareExchange (&product_generation, 0, 0))
+		_r_wnd_sendmessage ((HWND)context, 0, WM_APP_PRODUCT_SCAN, 0, (LPARAM)&scan);
+
+	_r_obj_dereference (scan.paths);
+	_InterlockedExchange (&scan_pending, 0);
+}
+
+VOID _app_product_schedule (
+	_In_ HWND hwnd
+)
+{
+	PR_LIST apps, stale;
+	PITEM_APP app;
+
+	if (product_stopping || !_app_product_getmask () || _wfp_isfiltersapplying () || !_wfp_isfiltersinstalled ())
+		return;
+
+	apps = _app_product_owned (PRODUCT_ALL, 0);
+	stale = _r_obj_createlist (4, NULL);
+
+	for (ULONG_PTR i = 0; i < _r_obj_getlistsize (apps); i++)
+	{
+		app = _r_obj_getlistitem (apps, i);
+
+		_r_queuedlock_acquireshared (&lock_transaction);
+		BOOLEAN missing = app->is_haveerrors || _r_obj_isempty (app->guids);
+		_r_queuedlock_releaseshared (&lock_transaction);
+
+		if (missing || !_app_product_iscurrent (app) || _app_isapphaverule (app->app_hash, TRUE) ||
+			_app_product_denied (app, app->product_mask))
+			_r_obj_addlistitem (stale, app, NULL);
+	}
+
+	if (!_app_product_withdraw (hwnd, stale))
+		_r_log (LOG_LEVEL_ERROR, NULL, TEXT (__FUNCTION__), NULL, STATUS_UNSUCCESSFUL);
+
+	_r_obj_dereference (stale);
+	_r_obj_dereference (apps);
+
+	if (!_InterlockedCompareExchange (&scan_pending, 1, 0))
+		_r_workqueue_queueitem (&file_queue, &_app_product_scan, hwnd);
+}
+
+VOID _app_product_scanresult (
+	_In_ HWND hwnd,
+	_In_ PVOID context
+)
+{
+	PPRODUCT_SCAN scan = context;
+	PITEM_APP app;
+	PR_STRING path;
+	ULONG group;
+	BOOLEAN temporary;
+
+	if (scan->generation != _InterlockedCompareExchange (&product_generation, 0, 0) ||
+		_wfp_isfiltersapplying () || !_wfp_isfiltersinstalled ())
+		return;
+
+	for (ULONG_PTR i = 0; i < _r_obj_getlistsize (scan->paths); i++)
+	{
+		path = _r_obj_getlistitem (scan->paths, i);
+		app = _app_getappitem (_r_str_gethash (&path->sr, TRUE));
+
+		if (!app)
+		{
+			app = _app_addapplication (hwnd, DATA_APP_REGULAR, path, NULL, NULL);
+
+			if (app)
+				app->product_discovered = TRUE;
+		}
+
+		if (!app)
+			continue;
+
+		if (_app_auto_eligible (app) && _r_str_isequal (&app->original_path->sr, &path->sr, TRUE))
+		{
+			group = _app_product_scope_ex (path, &temporary);
+
+			if (group && _app_product_grant (hwnd, app, group, temporary) &&
+				app->notification && _app_auto_covered (app, app->notification))
+				_app_notify_freeobject (NULL, app);
+		}
+
+		_r_obj_dereference (app);
+	}
+}

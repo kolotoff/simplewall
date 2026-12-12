@@ -242,6 +242,7 @@ BOOLEAN _app_setappinfo (
 
 			timestamp = *((PLONG64)value);
 
+			ptr_app->manual_override = TRUE;
 			// check timer expiration
 			if (timestamp <= _r_unixtime_now ())
 			{
@@ -269,7 +270,10 @@ BOOLEAN _app_setappinfo (
 			is_success = _wfp_destroyfilters_array (_wfp_getenginehandle (), ptr_app->guids, DBG_ARG, TRUE);
 
 			if (is_success)
+			{
 				ptr_app->is_enabled = FALSE;
+				_app_recordmanual (ptr_app);
+			}
 
 			_r_queuedlock_releaseexclusive (&lock_transaction);
 
@@ -1153,6 +1157,70 @@ VOID _app_setruleiteminfo (
 	}
 }
 
+// An explicit notification/timer decision takes ownership only after the
+// replacement transaction succeeds. Preserve the old grant on failure.
+BOOLEAN _app_manual_decide (
+	_In_ HWND hwnd,
+	_Inout_ PITEM_APP ptr_app,
+	_In_ BOOLEAN enabled,
+	_In_ BOOLEAN silent,
+	_In_ LONG64 seconds
+)
+{
+	PR_LIST items;
+	LONG64 owner;
+	ULONG group;
+	BOOLEAN was_enabled, applied;
+
+	items = _r_obj_createlist (1, NULL);
+	_r_obj_addlistitem (items, ptr_app, NULL);
+
+	_r_queuedlock_acquireexclusive (&lock_profile);
+	_r_queuedlock_acquireexclusive (&lock_transaction);
+	was_enabled = !!ptr_app->is_enabled;
+	group = ptr_app->product_mask;
+	owner = ptr_app->auto_owner;
+	ptr_app->is_enabled = enabled;
+
+	if (enabled)
+	{
+		ptr_app->product_mask = 0;
+		ptr_app->auto_owner = 0;
+	}
+
+	applied = _wfp_updatecheckeditems (_wfp_getenginehandle (), items, TRUE);
+
+	if (applied)
+	{
+		ptr_app->is_silent = silent;
+		_app_recordmanual (ptr_app);
+		_app_timer_remove (ptr_app);
+
+		if (enabled && seconds > 0)
+			ptr_app->timer = _r_unixtime_now () + seconds;
+	}
+	else
+	{
+		ptr_app->is_enabled = was_enabled;
+		ptr_app->product_mask = group;
+		ptr_app->auto_owner = owner;
+		ptr_app->decision_reason = IDS_AUTO_FAILED;
+	}
+
+	_r_queuedlock_releaseexclusive (&lock_transaction);
+	_r_queuedlock_releaseexclusive (&lock_profile);
+	_r_obj_dereference (items);
+
+	if (applied && enabled && seconds > 0)
+	{
+		_app_timer_setdeadline (hwnd, ptr_app, ptr_app->timer);
+		applied = _app_istimerset (ptr_app);
+	}
+
+	_app_listview_updateitemby_param (hwnd, ptr_app->app_hash, TRUE);
+	return applied;
+}
+
 BOOLEAN _app_setcheckeditems (
 	_In_ PR_LIST items,
 	_In_ BOOLEAN is_app,
@@ -1189,7 +1257,10 @@ BOOLEAN _app_setcheckeditems (
 			ptr_app = (PITEM_APP)_r_obj_getlistitem (items, i);
 
 			if (is_success)
+			{
 				_app_timer_remove (ptr_app);
+				_app_recordmanual (ptr_app);
+			}
 			else
 				ptr_app->is_enabled = !is_enabled;
 		}
@@ -1700,7 +1771,7 @@ BOOLEAN _app_isappused (
 	_In_ PITEM_APP ptr_app
 )
 {
-	return (ptr_app->is_enabled || ptr_app->is_silent || ptr_app->is_undeletable || _app_isapphaverule (ptr_app->app_hash, TRUE)) ? TRUE : FALSE;
+	return (ptr_app->manual_override || ptr_app->is_enabled || ptr_app->is_silent || ptr_app->is_undeletable || _app_isapphaverule (ptr_app->app_hash, TRUE)) ? TRUE : FALSE;
 }
 
 BOOLEAN _app_issystemhash (
@@ -1883,7 +1954,8 @@ static VOID _app_profile_refresh ()
 	_r_obj_clearhashtable (rules_config);
 	_r_queuedlock_releaseexclusive (&lock_rules_config);
 
-	// clear auto rules
+	// clear auto rules and invalidate queued discovery from the previous profile
+	_app_product_loadmask (0);
 	_app_autorules_clear ();
 
 	// generate services list
@@ -1972,6 +2044,12 @@ NTSTATUS _app_profile_load (
 	_r_queuedlock_releaseshared (&lock_apps);
 
 	is_update = NT_SUCCESS (status) || needs_defaults;
+
+	if (is_update && !_wfp_clearproductfilters ())
+	{
+		status = STATUS_UNSUCCESSFUL;
+		is_update = FALSE;
+	}
 
 	if (is_update)
 	{
@@ -2099,6 +2177,12 @@ NTSTATUS _app_profile_reset (
 	NTSTATUS backup_status, internal_status, status;
 
 	_r_queuedlock_acquireexclusive (&lock_profile);
+
+	if (!_wfp_clearproductfilters ())
+	{
+		_r_queuedlock_releaseexclusive (&lock_profile);
+		return STATUS_UNSUCCESSFUL;
+	}
 
 	// Preserve both copies in case profile load recovered from the rolling backup.
 	status = _r_path_makebackup (&profile_info.profile_path->sr, FALSE);
@@ -2272,6 +2356,7 @@ PITEM_AUTORULE _app_autorules_add (
 	}
 
 	ptr_rule = (PITEM_AUTORULE)_r_obj_allocate (sizeof (ITEM_AUTORULE), &_app_dereferenceautorule);
+	ptr_rule->rule_id = (((LONG64)(_r_math_getrandom () & LONG_MAX)) << 32) | _r_math_getrandom () | 1;
 
 	ptr_rule->is_allow = is_allow;
 
@@ -2550,10 +2635,11 @@ static BOOLEAN _app_autorules_matchrule (
 }
 
 _Success_ (return)
-BOOLEAN _app_autorules_match (
+static BOOLEAN _app_autorules_find (
 	_In_ PITEM_APP ptr_app,
 	_In_opt_ PR_STRING signature,
-	_Out_ PBOOLEAN is_allow
+	_Out_ PBOOLEAN is_allow,
+	_Out_opt_ PLONG64 owner
 )
 {
 	PITEM_AUTORULE ptr_rule;
@@ -2582,6 +2668,10 @@ BOOLEAN _app_autorules_match (
 			if (_app_autorules_matchrule (ptr_rule, ptr_app->real_path, signature))
 			{
 				*is_allow = ptr_rule->is_allow;
+
+				if (owner)
+					*owner = ptr_rule->rule_id;
+
 				is_found = TRUE;
 
 				break;
@@ -2594,10 +2684,80 @@ BOOLEAN _app_autorules_match (
 	return is_found;
 }
 
+BOOLEAN _app_autorules_match (
+	_In_ PITEM_APP ptr_app,
+	_In_opt_ PR_STRING signature,
+	_Out_ PBOOLEAN is_allow
+)
+{
+	return _app_autorules_find (ptr_app, signature, is_allow, NULL);
+}
+
+BOOLEAN _app_product_setmask (
+	_In_ HWND hwnd,
+	_In_ ULONG mask,
+	_In_ ULONG app_hash
+)
+{
+	NTSTATUS status, backup_status;
+	PITEM_APP app;
+	ULONG previous = _app_product_getmask ();
+	BOOLEAN applied = TRUE, temporary;
+	ULONG group;
+
+	if (mask & ~PRODUCT_ALL)
+		return FALSE;
+
+	if ((previous & ~mask) && !_app_product_revoke (hwnd, previous & ~mask, 0))
+		return FALSE;
+
+	// Save just the selection, never an unconditional per-path permit. On a
+	// failed write restore the previous policy and rediscover its members.
+	_r_queuedlock_acquireexclusive (&lock_profile);
+	_app_product_loadmask (mask);
+	status = _app_profile_write (FALSE, &backup_status);
+
+	if (!NT_SUCCESS (status))
+		_app_product_loadmask (previous);
+
+	_r_queuedlock_releaseexclusive (&lock_profile);
+
+	if (!NT_SUCCESS (status))
+	{
+		_r_log (LOG_LEVEL_ERROR, NULL, TEXT (__FUNCTION__), NULL, status);
+		_app_product_schedule (hwnd);
+		return FALSE;
+	}
+
+	// Handle the triggering notification before returning to the popup. All
+	// other members are discovered asynchronously, including pending apps.
+	if (app_hash && mask && _wfp_isfiltersinstalled ())
+	{
+		app = _app_getappitem (app_hash);
+
+		if (app)
+		{
+			if (_app_auto_eligible (app) && (_app_product_scope (app->real_path) & mask))
+			{
+				group = _app_product_scope_ex (app->real_path, &temporary);
+				applied = group && _app_product_grant (hwnd, app, group, temporary);
+			}
+
+			_r_obj_dereference (app);
+		}
+	}
+
+	_app_product_schedule (hwnd);
+	return applied;
+}
+
 typedef struct _AUTORULE_DECISION
 {
 	PITEM_APP app;
 	PR_STRING signature;
+	PITEM_LOG event;
+	ULONG group;
+	BOOLEAN temporary;
 } AUTORULE_DECISION, *PAUTORULE_DECISION;
 
 BOOLEAN _app_autorules_applydecision (
@@ -2608,7 +2768,8 @@ BOOLEAN _app_autorules_applydecision (
 	PAUTORULE_DECISION decision = (PAUTORULE_DECISION)context;
 	PITEM_APP ptr_app;
 	PR_LIST rules;
-	BOOLEAN had_errors, is_allow, is_applied = FALSE;
+	LONG64 owner;
+	BOOLEAN is_allow, is_applied = FALSE;
 
 	if (!decision)
 		return FALSE;
@@ -2618,65 +2779,89 @@ BOOLEAN _app_autorules_applydecision (
 	if (!ptr_app)
 		return FALSE;
 
-	if (ptr_app != decision->app || ptr_app->is_enabled || ptr_app->is_silent || ptr_app->is_undeletable || _app_istimerset (ptr_app))
+	if (ptr_app != decision->app || !_app_auto_eligible (ptr_app))
 		goto CleanupExit;
 
-	if (!_app_autorules_match (ptr_app, decision->signature, &is_allow))
+	if (decision->group)
+	{
+		is_applied = _app_product_grant (hwnd, ptr_app, decision->group, decision->temporary);
+		goto CleanupExit;
+	}
+
+	if ((_app_product_getmask () && (_app_product_scope (ptr_app->real_path) & _app_product_getmask ())) ||
+		!_app_autorules_find (ptr_app, decision->signature, &is_allow, &owner))
 		goto CleanupExit;
 
-	had_errors = !!ptr_app->is_haveerrors;
+	_r_queuedlock_acquireexclusive (&lock_profile);
+	_r_queuedlock_acquireexclusive (&lock_transaction);
 	ptr_app->is_enabled = is_allow;
 	ptr_app->is_silent = !is_allow;
-	is_applied = TRUE;
+	ptr_app->auto_owner = is_allow ? owner : 0;
 
-	if (_wfp_isfiltersinstalled ())
+	rules = _r_obj_createlist (1, NULL);
+	_r_obj_addlistitem (rules, ptr_app, NULL);
+	is_applied = _wfp_updatecheckeditems (_wfp_getenginehandle (), rules, TRUE);
+	_r_obj_dereference (rules);
+
+	if (is_applied)
 	{
-		rules = _r_obj_createlist (1, NULL);
-		_r_obj_addlistitem (rules, ptr_app, NULL);
-		is_applied = _wfp_createappfilters (_wfp_getenginehandle (), rules, DBG_ARG, FALSE);
-		_r_obj_dereference (rules);
-
-		if (!is_applied)
-		{
-			ptr_app->is_enabled = FALSE;
-			ptr_app->is_silent = FALSE;
-			ptr_app->is_haveerrors = had_errors;
-			goto CleanupExit;
-		}
+		ptr_app->permit_sequence = is_allow ? _InterlockedCompareExchange64 (&log_event_sequence, 0, 0) : 0;
+		ptr_app->decision_reason = decision->signature ? IDS_AUTO_SIGNER : IDS_AUTO_PATH;
 	}
+	else
+	{
+		ptr_app->is_enabled = FALSE;
+		ptr_app->is_silent = FALSE;
+		ptr_app->auto_owner = 0;
+		ptr_app->decision_reason = IDS_AUTO_FAILED;
+	}
+
+	_r_queuedlock_releaseexclusive (&lock_transaction);
+	_r_queuedlock_releaseexclusive (&lock_profile);
 
 	_app_listview_updateitemby_param (hwnd, ptr_app->app_hash, TRUE);
 	_app_listview_updateby_id (hwnd, ptr_app->type, PR_UPDATE_TYPE);
 
 CleanupExit:
 
-	_r_obj_dereference (ptr_app);
+	if (is_applied && decision->event && ptr_app->is_enabled && !_app_auto_covered (ptr_app, decision->event))
+		is_applied = FALSE;
 
+	_r_obj_dereference (ptr_app);
 	return is_applied;
 }
 
 BOOLEAN _app_autorules_applytoapp (
 	_In_opt_ HWND hwnd,
 	_In_ PITEM_APP ptr_app,
-	_In_ BOOLEAN is_allowsync
+	_In_ BOOLEAN is_allowsync,
+	_In_opt_ PITEM_LOG ptr_log
 )
 {
 	AUTORULE_DECISION decision = {0};
 	PR_STRING signature;
 	HWND hmain;
+	ULONG mask;
 	BOOLEAN is_allow, is_applied, is_match;
 
 	UNREFERENCED_PARAMETER (hwnd);
 
-	if (_app_autorules_isempty ())
+	mask = _app_product_getmask ();
+
+	if (!mask && _app_autorules_isempty ())
 		return FALSE;
 
-	if (ptr_app->type != DATA_APP_REGULAR)
+	if (ptr_log && (!ptr_log->is_default_block || !ptr_log->path ||
+		!_r_str_isequal (&ptr_log->path->sr, &ptr_app->original_path->sr, TRUE)))
 		return FALSE;
 
-	// only apps without a decision: never override what the user chose
-	if (ptr_app->is_enabled || ptr_app->is_silent || ptr_app->is_undeletable || _app_istimerset (ptr_app))
+	if (!_app_auto_eligible (ptr_app))
+	{
+		if (ptr_app->manual_override || (!ptr_app->is_enabled && !ptr_app->is_silent))
+			ptr_app->decision_reason = IDS_AUTO_SKIPPED;
+
 		return FALSE;
+	}
 
 	hmain = _r_app_gethwnd ();
 
@@ -2684,35 +2869,64 @@ BOOLEAN _app_autorules_applytoapp (
 		return FALSE;
 
 	decision.app = ptr_app;
+	decision.event = ptr_log;
 
-	if (!_app_autorules_match (ptr_app, NULL, &is_allow))
+	// A selected component requires authentication even if a broad legacy
+	// folder rule also matches. Never widen a product grant to inbound.
+	if (mask && _app_product_iscandidate (ptr_app->real_path) && (_app_product_scope (ptr_app->real_path) & mask))
+	{
+		if (ptr_log && ptr_log->direction != FWP_DIRECTION_OUTBOUND)
+			return FALSE;
+
+		decision.group = _app_product_identify (ptr_app->real_path, &decision.temporary);
+
+		if (!(decision.group & mask))
+		{
+			ptr_app->decision_reason = IDS_AUTO_MISMATCH;
+			return FALSE;
+		}
+	}
+	else if (!_app_autorules_match (ptr_app, NULL, &is_allow))
 	{
 		if (!_app_autorules_havepublisherrules ())
+		{
+			ptr_app->decision_reason = IDS_AUTO_UNMATCHED;
 			return FALSE;
+		}
 
 		if (!is_allowsync || ptr_app->is_autorulechecked)
 		{
 			signature = _app_autorules_getappsignature (ptr_app, FALSE);
 
-			if (!signature)
-				return FALSE;
+			if (signature)
+			{
+				is_match = _app_autorules_match (ptr_app, signature, &is_allow);
+				_r_obj_dereference (signature);
 
-			is_match = _app_autorules_match (ptr_app, signature, &is_allow);
-			_r_obj_dereference (signature);
-
-			if (!is_match)
+				if (!is_match)
+					return FALSE;
+			}
+			else if (!is_allowsync)
+			{
 				return FALSE;
+			}
 		}
 
-		// Confirm publisher matches against the file currently on disk.
 		decision.signature = _app_autorules_getappsignature (ptr_app, TRUE);
-		ptr_app->is_autorulechecked = TRUE;
+		ptr_app->is_autorulechecked = decision.signature != NULL;
 
-		if (!decision.signature)
+		if (!_app_autorules_match (ptr_app, decision.signature, &is_allow))
+		{
+			ptr_app->decision_reason = IDS_AUTO_UNMATCHED;
+
+			if (decision.signature)
+				_r_obj_dereference (decision.signature);
+
 			return FALSE;
+		}
 	}
 
-	// Serialize the policy mutation with manual decisions and profile reloads on the UI thread.
+	// Serialize the policy mutation with manual decisions and profile reloads.
 	is_applied = !!_r_wnd_sendmessage (hmain, 0, WM_APP_AUTORULE_DECISION, 0, (LPARAM)&decision);
 
 	if (decision.signature)
@@ -2918,6 +3132,20 @@ BOOLEAN _app_autorules_createfromnotify (
 	if (!ptr_rule)
 		return FALSE;
 
+	if (!is_allow)
+	{
+		HWND hmain = _r_app_gethwnd ();
+
+		if (!_app_product_revoke (hmain, 0, ptr_rule->rule_id))
+		{
+			ptr_rule->is_allow = TRUE;
+			_r_show_message (hwnd, MB_OK | MB_ICONERROR, NULL, _r_locale_getstring (IDS_PRODUCT_ERROR));
+			return FALSE;
+		}
+
+		_app_product_schedule (hmain);
+	}
+
 	// collect apps first, filters and listview updates must not run under the apps lock
 	apps = _r_obj_createlist (0x10, &_r_obj_dereference);
 
@@ -2944,7 +3172,7 @@ BOOLEAN _app_autorules_createfromnotify (
 			continue;
 
 		// apps waiting for an answer get a real signature check, the rest use the cache
-		if (_app_autorules_applytoapp (hwnd, ptr_item, (ptr_item->notification != NULL) || (ptr_item->app_hash == app_hash)))
+		if (_app_autorules_applytoapp (hwnd, ptr_item, (ptr_item->notification != NULL) || (ptr_item->app_hash == app_hash), ptr_item->notification))
 		{
 			if (ptr_item->notification)
 				_r_obj_clearreference ((PVOID_PTR)&ptr_item->notification);
@@ -3039,6 +3267,17 @@ VOID _app_autorules_removefrommenu (
 
 	if (_r_show_message (hwnd, MB_YESNO | MB_ICONEXCLAMATION, NULL, _r_locale_getstring (IDS_QUESTION_DELETE)) != IDYES)
 		return;
+
+	if (index >= _r_obj_getlistsize (autorules_list))
+		return;
+
+	PITEM_AUTORULE rule = _r_obj_getlistitem (autorules_list, index);
+
+	if (!rule || !_app_product_revoke (hwnd, 0, rule->rule_id))
+	{
+		_r_show_message (hwnd, MB_OK | MB_ICONERROR, NULL, _r_locale_getstring (IDS_PRODUCT_ERROR));
+		return;
+	}
 
 	if (_app_autorules_remove (index))
 		_app_profile_save (hwnd);

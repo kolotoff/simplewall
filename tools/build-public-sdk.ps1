@@ -1,7 +1,7 @@
 #Requires -Version 7.0
 
 [CmdletBinding()]
-param()
+param([switch]$VisualStudio2026)
 
 $ErrorActionPreference = 'Stop'
 
@@ -17,13 +17,15 @@ $executablePath = Join-Path $tempRoot 'public-sdk-build/simplewall.exe'
 
 $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
 if (!(Test-Path -LiteralPath $vswhere -PathType Leaf)) {
-    throw 'Install Visual Studio 2022 or its Build Tools with the C++ desktop workload.'
+    throw 'Install Visual Studio or its Build Tools with the C++ desktop workload.'
 }
 
-$msbuild = & $vswhere -latest -products '*' -version '[17.0,18.0)' `
+$vsVersion = if ($VisualStudio2026) { '[18.0,19.0)' } else { '[17.0,18.0)' }
+$toolset = if ($VisualStudio2026) { 'v145' } else { 'v143' }
+$msbuild = & $vswhere -latest -products '*' -version $vsVersion `
     -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find 'MSBuild\Current\Bin\amd64\MSBuild.exe'
 if ($LASTEXITCODE -ne 0 -or !$msbuild) {
-    throw 'Could not find x64 MSBuild from Visual Studio 2022 with the v143 C++ tools.'
+    throw "Could not find x64 MSBuild with C++ tools for $toolset."
 }
 
 $routineTag = 'v.2.7.11'
@@ -82,7 +84,7 @@ $buildArguments = @(
     '-p:RestorePackagesConfig=true'
     '-p:Configuration=Release'
     '-p:Platform=x64'
-    '-p:PlatformToolset=v143'
+    "-p:PlatformToolset=$toolset"
     '-p:WindowsTargetPlatformVersion=10.0.26100.0'
     "-p:ForceImportBeforeCppTargets=$propsPath"
     "-p:PublicRoutineRoot=$preparedRoot"

@@ -2,6 +2,12 @@
 // Copyright (c) 2016-2026 Henry++
 
 #include "global.h"
+#include <sddl.h>
+
+// Protected by lock_transaction. Ownership follows the committed GUID array even
+// while the caller is changing a generated entry to a manual decision.
+static HANDLE product_engine = NULL;
+static PR_LIST product_apps = NULL;
 
 // there is russian documentation on how WFP works:
 // https://www.cyberforum.ru/drivers-programming/thread1298567.html
@@ -136,6 +142,188 @@ BOOLEAN _wfp_isfiltersinstalled ()
 ENUM_INSTALL_TYPE _wfp_getinstalltype ()
 {
 	return _wfp_isproviderinstalled (_wfp_getenginehandle ());
+}
+
+static ULONG_PTR _wfp_findproductfilters (
+	_In_ PR_ARRAY guids
+)
+{
+	PITEM_APP app;
+
+	if (product_apps)
+	{
+		for (ULONG_PTR i = 0; i < _r_obj_getlistsize (product_apps); i++)
+		{
+			app = (PITEM_APP)_r_obj_getlistitem (product_apps, i);
+
+			if (app->guids == guids)
+				return i;
+		}
+	}
+
+	return SIZE_MAX;
+}
+
+static BOOLEAN _wfp_ownsproductfilters (
+	_In_ PR_ARRAY guids
+)
+{
+	return _wfp_findproductfilters (guids) != SIZE_MAX;
+}
+
+static BOOLEAN _wfp_openproductengine ()
+{
+	FWPM_SESSION0 session = {0};
+	ULONG status;
+
+	if (product_engine)
+		return TRUE;
+
+	session.displayData.name = _r_app_getname ();
+	session.flags = FWPM_SESSION_FLAG_DYNAMIC;
+	session.txnWaitTimeoutInMSec = TRANSACTION_TIMEOUT;
+
+	status = FwpmEngineOpen0 (NULL, RPC_C_AUTHN_DEFAULT, NULL, &session, &product_engine);
+
+	if (status != ERROR_SUCCESS)
+	{
+		_r_log (LOG_LEVEL_ERROR, &GUID_TrayIcon, L"FwpmEngineOpen0", NULL, status);
+		product_engine = NULL;
+		return FALSE;
+	}
+
+	product_apps = _r_obj_createlist (0x04, &_r_obj_dereference);
+
+	return TRUE;
+}
+
+static BOOLEAN _wfp_closeproductengine ()
+{
+	PITEM_APP app;
+	ULONG status;
+
+	if (!product_engine)
+		return TRUE;
+
+	// BFE also removes these permits on a crash or other unexpected exit.
+	status = FwpmEngineClose0 (product_engine);
+
+	if (status != ERROR_SUCCESS)
+	{
+		_r_log (LOG_LEVEL_ERROR, &GUID_TrayIcon, L"FwpmEngineClose0", NULL, status);
+		return FALSE;
+	}
+
+	for (ULONG_PTR i = 0; i < _r_obj_getlistsize (product_apps); i++)
+	{
+		app = (PITEM_APP)_r_obj_getlistitem (product_apps, i);
+		app->is_haveerrors = app->is_enabled;
+		_r_obj_cleararray (app->guids);
+	}
+
+	_r_obj_clearreference ((PVOID_PTR)&product_apps);
+	product_engine = NULL;
+
+	return TRUE;
+}
+
+BOOLEAN _wfp_clearproductfilters ()
+{
+	BOOLEAN is_success;
+
+	_r_queuedlock_acquireexclusive (&lock_transaction);
+	is_success = _wfp_closeproductengine ();
+	_r_queuedlock_releaseexclusive (&lock_transaction);
+
+	return is_success;
+}
+
+// Called outside lock_transaction. The UI must see a committed permit for the
+// event's ALE layer, even if an earlier apply reported success.
+BOOLEAN _wfp_apphaspermit (
+	_In_ PITEM_APP ptr_app,
+	_In_ FWP_DIRECTION direction,
+	_In_ ADDRESS_FAMILY af
+)
+{
+	FWPM_FILTER0 *filter;
+	PITEM_APP current = NULL;
+	HANDLE engine_handle;
+	LPCGUID layer, condition;
+	BOOLEAN has_permit = FALSE;
+
+	if (af != AF_INET && af != AF_INET6)
+		return FALSE;
+
+	if (direction == FWP_DIRECTION_OUTBOUND)
+		layer = af == AF_INET ? &FWPM_LAYER_ALE_AUTH_CONNECT_V4 : &FWPM_LAYER_ALE_AUTH_CONNECT_V6;
+	else if (direction == FWP_DIRECTION_INBOUND)
+		layer = af == AF_INET ? &FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4 : &FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6;
+	else
+		return FALSE;
+
+	_r_queuedlock_acquireshared (&lock_transaction);
+
+	if (!ptr_app->is_enabled || ptr_app->is_haveerrors || _r_obj_isempty (ptr_app->guids))
+		goto CleanupExit;
+
+	if (!!ptr_app->product_mask != _wfp_ownsproductfilters (ptr_app->guids))
+		goto CleanupExit;
+
+	if (ptr_app->product_mask && (direction != FWP_DIRECTION_OUTBOUND || !_app_product_iscurrent (ptr_app)))
+		goto CleanupExit;
+
+	current = _app_getappitem (ptr_app->app_hash);
+
+	if (current != ptr_app)
+		goto CleanupExit;
+
+	engine_handle = _wfp_getenginehandle ();
+
+	if (_wfp_isproviderinstalled (engine_handle) == INSTALL_DISABLED)
+		goto CleanupExit;
+
+	if (ptr_app->type == DATA_APP_SERVICE)
+		condition = &FWPM_CONDITION_ALE_USER_ID;
+	else if (ptr_app->type == DATA_APP_UWP)
+		condition = &FWPM_CONDITION_ALE_PACKAGE_ID;
+	else
+		condition = &FWPM_CONDITION_ALE_APP_ID;
+
+	for (ULONG_PTR i = 0; i < _r_obj_getarraysize (ptr_app->guids); i++)
+	{
+		if (FwpmFilterGetByKey0 (engine_handle, (LPCGUID)_r_obj_getarrayitem (ptr_app->guids, i), &filter) != ERROR_SUCCESS)
+			continue;
+
+		if (filter->action.type == FWP_ACTION_PERMIT && !(filter->flags & FWPM_FILTER_FLAG_DISABLED) &&
+			filter->providerKey && IsEqualGUID (filter->providerKey, &GUID_WfpProvider) &&
+			IsEqualGUID (&filter->subLayerKey, &GUID_WfpSublayer) && IsEqualGUID (&filter->layerKey, layer))
+		{
+			for (UINT32 j = 0; j < filter->numFilterConditions; j++)
+			{
+				if (filter->filterCondition[j].matchType == FWP_MATCH_EQUAL &&
+					IsEqualGUID (&filter->filterCondition[j].fieldKey, condition))
+				{
+					has_permit = TRUE;
+					break;
+				}
+			}
+		}
+
+		FwpmFreeMemory0 ((PVOID_PTR)&filter);
+
+		if (has_permit)
+			break;
+	}
+
+CleanupExit:
+
+	_r_queuedlock_releaseshared (&lock_transaction);
+
+	if (current)
+		_r_obj_dereference (current);
+
+	return has_permit;
 }
 
 _Ret_maybenull_
@@ -482,7 +670,7 @@ ULONG _wfp_createfilter (
 	// set filter flags
 	if ((flags & FWPM_FILTER_FLAG_BOOTTIME) == 0)
 	{
-		if (!config.is_filterstemporary)
+		if (!config.is_filterstemporary && engine_handle != product_engine)
 			filter.flags |= FWPM_FILTER_FLAG_PERSISTENT;
 
 		// filter is indexed to help enable faster lookup during classification (win8+)
@@ -609,9 +797,15 @@ BOOLEAN _wfp_destroyfilters_array (
 )
 {
 	BOOLEAN is_success = TRUE;
+	ULONG_PTR product_index;
 
 	if (!is_locked)
 		_r_queuedlock_acquireexclusive (&lock_transaction);
+
+	product_index = _wfp_findproductfilters (guids);
+
+	if (product_index != SIZE_MAX)
+		engine_handle = product_engine;
 
 	if (!_r_obj_isempty (guids))
 	{
@@ -642,10 +836,40 @@ BOOLEAN _wfp_destroyfilters_array (
 		}
 	}
 
+	if (is_success && product_index != SIZE_MAX)
+		_r_obj_removelistitem (product_apps, product_index);
+
 	if (!is_locked)
 		_r_queuedlock_releaseexclusive (&lock_transaction);
 
 	return is_success;
+}
+
+// Optional extra restriction for registered desktop images. The condition
+// is a security descriptor evaluated against the package claim, not a SID.
+// Only use it when the OS exposes the field on BOTH outbound ALE layers.
+static BOOLEAN _wfp_hasfamilyfield (
+	_In_ HANDLE engine_handle,
+	_In_ LPCGUID layer_id
+)
+{
+	FWPM_LAYER0 *layer;
+	BOOLEAN found = FALSE;
+
+	if (FwpmLayerGetByKey0 (engine_handle, layer_id, &layer) != ERROR_SUCCESS)
+		return FALSE;
+
+	for (UINT32 i = 0; i < layer->numFields; i++)
+	{
+		if (IsEqualGUID (layer->field[i].fieldKey, &FWPM_CONDITION_ALE_PACKAGE_FAMILY_NAME))
+		{
+			found = TRUE;
+			break;
+		}
+	}
+
+	FwpmFreeMemory0 ((PVOID_PTR)&layer);
+	return found;
 }
 
 static ULONG _wfp_createrulefilter (
@@ -653,6 +877,7 @@ static ULONG _wfp_createrulefilter (
 	_In_ ENUM_TYPE_DATA filter_type,
 	_In_opt_ LPCWSTR filter_name,
 	_In_opt_ ULONG app_hash,
+	_In_opt_ PITEM_APP expected_app,
 	_In_opt_ PITEM_FILTER_CONFIG filter_config,
 	_In_opt_ PCR_STRINGREF rule_remote,
 	_In_opt_ PCR_STRINGREF rule_local,
@@ -664,7 +889,8 @@ static ULONG _wfp_createrulefilter (
 {
 	PCR_STRINGREF rules[] = {rule_remote, rule_local};
 	FWPM_FILTER_CONDITION0 fwfc[0x08] = {0};
-	FWP_BYTE_BLOB *byte_blob = NULL;
+	FWP_BYTE_BLOB *byte_blob = NULL, *app_id = NULL;
+	FWP_BYTE_BLOB family = {0};
 	PITEM_APP ptr_app = NULL;
 	FWP_DIRECTION direction;
 	ITEM_ADDRESS addresses[RTL_NUMBER_OF (rules)];
@@ -695,7 +921,7 @@ static ULONG _wfp_createrulefilter (
 	{
 		ptr_app = _app_getappitem (app_hash);
 
-		if (!ptr_app)
+		if (!ptr_app || (expected_app && expected_app != ptr_app) || _r_obj_isstringempty (ptr_app->original_path))
 		{
 			_r_log_v (LOG_LEVEL_WARNING, NULL, TEXT (__FUNCTION__), STATUS_NOT_FOUND, L"App \"%" TEXT (PR_ULONG) L"\" was not found!", app_hash);
 
@@ -704,7 +930,47 @@ static ULONG _wfp_createrulefilter (
 			goto CleanupExit;
 		}
 
-		if (ptr_app->type == DATA_APP_SERVICE) // windows service
+		if (expected_app && (engine_handle == product_engine || ptr_app->auto_owner))
+		{
+			ULONG attributes = GetFileAttributesW (ptr_app->original_path->buffer);
+
+			// Do not synthesize an automatic permit from just a drive root.
+			if (ptr_app->type != DATA_APP_REGULAR || attributes == INVALID_FILE_ATTRIBUTES ||
+				(attributes & FILE_ATTRIBUTE_DIRECTORY) ||
+				FwpmGetAppIdFromFileName0 (ptr_app->original_path->buffer, &app_id) != ERROR_SUCCESS ||
+				!app_id || !app_id->size)
+			{
+				result = ERROR_NOT_FOUND;
+				goto CleanupExit;
+			}
+
+			fwfc[count].fieldKey = FWPM_CONDITION_ALE_APP_ID;
+			fwfc[count].matchType = FWP_MATCH_EQUAL;
+			fwfc[count].conditionValue.type = FWP_BYTE_BLOB_TYPE;
+			fwfc[count].conditionValue.byteBlob = app_id;
+			count += 1;
+
+			if (ptr_app->product_mask == PRODUCT_DESKTOP &&
+				_r_config_getboolean (L"IsProductPackageFamilyEnabled", FALSE, NULL) &&
+				_wfp_hasfamilyfield (engine_handle, &FWPM_LAYER_ALE_AUTH_CONNECT_V4) &&
+				_wfp_hasfamilyfield (engine_handle, &FWPM_LAYER_ALE_AUTH_CONNECT_V6))
+			{
+				if (!ConvertStringSecurityDescriptorToSecurityDescriptorW (
+					L"O:SYG:SYD:(XA;;CC;;;WD;(WIN://SYSAPPID Contains \"OpenAI.Codex_2p2nqsd0c76g0\"))",
+					SDDL_REVISION_1, (PSECURITY_DESCRIPTOR *)&family.data, &family.size))
+				{
+					result = GetLastError ();
+					goto CleanupExit;
+				}
+
+				fwfc[count].fieldKey = FWPM_CONDITION_ALE_PACKAGE_FAMILY_NAME;
+				fwfc[count].matchType = FWP_MATCH_EQUAL;
+				fwfc[count].conditionValue.type = FWP_SECURITY_DESCRIPTOR_TYPE;
+				fwfc[count].conditionValue.sd = &family;
+				count += 1;
+			}
+		}
+		else if (ptr_app->type == DATA_APP_SERVICE) // windows service
 		{
 			if (ptr_app->bytes)
 			{
@@ -910,6 +1176,12 @@ static ULONG _wfp_createrulefilter (
 
 CleanupExit:
 
+	if (family.data)
+		LocalFree (family.data);
+
+	if (app_id)
+		FwpmFreeMemory0 ((PVOID_PTR)&app_id);
+
 	if (byte_blob)
 		ByteBlobFree ((PVOID_PTR)&byte_blob);
 
@@ -968,7 +1240,7 @@ static ULONG _wfp_buildrulefilters (
 		// apply rules for kernel drivers (System)
 		if (ptr_rule->is_fordriver)
 		{
-			status = _wfp_createrulefilter (engine_handle, ptr_rule->type, rule_name, config.ntoskrnl_hash, &ptr_rule->config, &rule_remote_part, &rule_local_part, ptr_rule->weight, ptr_rule->action, 0, guids);
+			status = _wfp_createrulefilter (engine_handle, ptr_rule->type, rule_name, config.ntoskrnl_hash, NULL, &ptr_rule->config, &rule_remote_part, &rule_local_part, ptr_rule->weight, ptr_rule->action, 0, guids);
 
 			if (status == ERROR_SUCCESS)
 				is_added = TRUE;
@@ -981,7 +1253,7 @@ static ULONG _wfp_buildrulefilters (
 		// apply rules for service host (svchost)
 		if (ptr_rule->is_forservice)
 		{
-			status = _wfp_createrulefilter (engine_handle, ptr_rule->type, rule_name, config.svchost_hash, &ptr_rule->config, &rule_remote_part, &rule_local_part, ptr_rule->weight, ptr_rule->action, 0, guids);
+			status = _wfp_createrulefilter (engine_handle, ptr_rule->type, rule_name, config.svchost_hash, NULL, &ptr_rule->config, &rule_remote_part, &rule_local_part, ptr_rule->weight, ptr_rule->action, 0, guids);
 
 			if (status == ERROR_SUCCESS)
 				is_added = TRUE;
@@ -1000,7 +1272,7 @@ static ULONG _wfp_buildrulefilters (
 				if ((ptr_rule->is_fordriver || ptr_rule->is_forservice) && _app_issystemhash (hash_code))
 					continue;
 
-				status = _wfp_createrulefilter (engine_handle, ptr_rule->type, rule_name, hash_code, &ptr_rule->config, &rule_remote_part, &rule_local_part, ptr_rule->weight, ptr_rule->action, 0, guids);
+				status = _wfp_createrulefilter (engine_handle, ptr_rule->type, rule_name, hash_code, NULL, &ptr_rule->config, &rule_remote_part, &rule_local_part, ptr_rule->weight, ptr_rule->action, 0, guids);
 
 				if (status == ERROR_SUCCESS)
 					is_added = TRUE;
@@ -1012,7 +1284,7 @@ static ULONG _wfp_buildrulefilters (
 		}
 		else if (!ptr_rule->is_fordriver && !ptr_rule->is_forservice)
 		{
-			status = _wfp_createrulefilter (engine_handle, ptr_rule->type, rule_name, 0, &ptr_rule->config, &rule_remote_part, &rule_local_part, ptr_rule->weight, ptr_rule->action, 0, guids);
+			status = _wfp_createrulefilter (engine_handle, ptr_rule->type, rule_name, 0, NULL, &ptr_rule->config, &rule_remote_part, &rule_local_part, ptr_rule->weight, ptr_rule->action, 0, guids);
 
 			if (status == ERROR_SUCCESS)
 				is_added = TRUE;
@@ -1041,18 +1313,25 @@ static ULONG _wfp_buildappfilters (
 	_Inout_ PR_ARRAY guids
 )
 {
+	ITEM_FILTER_CONFIG outbound = {FWP_DIRECTION_OUTBOUND, 0, AF_UNSPEC};
 	PR_STRING string;
 	ULONG status;
 
 	if (!ptr_app->is_enabled)
 		return ERROR_SUCCESS;
 
+	if (!ptr_app->app_hash || !!ptr_app->product_mask != (engine_handle == product_engine))
+		return ERROR_INVALID_DATA;
+
 	string = _app_getappdisplayname (ptr_app, TRUE);
 	status = _wfp_createrulefilter (engine_handle, ptr_app->type, _r_obj_getstringordefault (string, L"<unknown app>"),
-		ptr_app->app_hash, NULL, NULL, NULL, FWW_APP, FWP_ACTION_PERMIT, 0, guids);
+		ptr_app->app_hash, ptr_app, ptr_app->product_mask ? &outbound : NULL, NULL, NULL, FWW_APP, FWP_ACTION_PERMIT, 0, guids);
 
 	if (string)
 		_r_obj_dereference (string);
+
+	if (status == ERROR_SUCCESS && _r_obj_getarraysize (guids) != (ptr_app->product_mask ? 2 : 4))
+		return ERROR_INVALID_DATA;
 
 	return status;
 }
@@ -1424,6 +1703,22 @@ typedef struct _WFP_FILTER_UPDATE
 	BOOLEAN has_error;
 } WFP_FILTER_UPDATE, *PWFP_FILTER_UPDATE;
 
+// A manual takeover or removal affecting associated rules commits in the
+// ordinary session first. Never send a dynamic GUID to that transaction.
+static BOOLEAN _wfp_retireproductfilters (
+	_In_ PR_ARRAY guids
+)
+{
+	if (!_wfp_ownsproductfilters (guids))
+		return TRUE;
+
+	if (_wfp_destroyfilters_array (product_engine, guids, DBG_ARG, TRUE))
+		return TRUE;
+
+	// If individual revocation fails, revoke this session's grants together.
+	return _wfp_closeproductengine ();
+}
+
 static BOOLEAN _wfp_replacefilters (
 	_In_ HANDLE engine_handle,
 	_In_opt_ PR_LIST apps,
@@ -1437,6 +1732,7 @@ static BOOLEAN _wfp_replacefilters (
 {
 	const ULONG_PTR app_count = apps ? _r_obj_getlistsize (apps) : 0;
 	const ULONG_PTR rule_count = rules ? _r_obj_getlistsize (rules) : 0;
+	const BOOLEAN is_product = (engine_handle == product_engine);
 	WFP_FILTER_UPDATE update;
 	PWFP_FILTER_UPDATE ptr_update;
 	PR_ARRAY updates, old_guids, old_callouts = NULL, global_guids = NULL, current_guids;
@@ -1472,7 +1768,7 @@ static BOOLEAN _wfp_replacefilters (
 	{
 		old_guids = _r_obj_createarray (sizeof (GUID), 0x10, NULL);
 
-		if (!_r_obj_isempty (removed_guids))
+		if (!_r_obj_isempty (removed_guids) && !_wfp_ownsproductfilters (removed_guids))
 			_r_obj_addarrayitems (old_guids, removed_guids->items, removed_guids->count);
 	}
 
@@ -1493,7 +1789,7 @@ static BOOLEAN _wfp_replacefilters (
 			current_guids = update.rule->guids;
 		}
 
-		if (!is_full && !_r_obj_isempty2 (current_guids))
+		if (!is_full && !_r_obj_isempty2 (current_guids) && is_product == _wfp_ownsproductfilters (current_guids))
 			_r_obj_addarrayitems (old_guids, current_guids->items, current_guids->count);
 
 		_r_obj_addarrayitem (updates, &update, NULL);
@@ -1522,6 +1818,14 @@ static BOOLEAN _wfp_replacefilters (
 		if (ptr_update->app ? !ptr_update->app->is_enabled : !ptr_update->rule->is_enabled)
 			continue;
 
+		// Product grants require the committed provider and sublayer. Revalidate
+		// and install each independently after the ordinary full transaction.
+		if (is_full && ptr_update->app && ptr_update->app->product_mask)
+		{
+			ptr_update->has_error = TRUE;
+			continue;
+		}
+
 		ptr_update->guids = _r_obj_createarray (sizeof (GUID), 0x02, NULL);
 
 		if (ptr_update->app)
@@ -1533,7 +1837,12 @@ static BOOLEAN _wfp_replacefilters (
 			status = _wfp_buildrulefilters (engine_handle, ptr_update->rule, ptr_update->guids);
 		}
 
-		if (status == ERROR_INVALID_DATA)
+		// An incremental enable is a decision about these specific apps. A
+		// successful commit with an absent app must not acknowledge the batch.
+		if (!is_full && ptr_update->app && status != ERROR_SUCCESS)
+			goto AbortTransaction;
+
+		if (status == ERROR_INVALID_DATA || (ptr_update->app && status == ERROR_NOT_FOUND))
 		{
 			if (!_wfp_deletefilterarray (engine_handle, ptr_update->guids, DBG_ARG_VAR))
 				goto AbortTransaction;
@@ -1556,6 +1865,9 @@ static BOOLEAN _wfp_replacefilters (
 
 	is_success = TRUE;
 
+	if (removed_guids && !_wfp_retireproductfilters (removed_guids))
+		is_success = FALSE;
+
 	if (is_full)
 	{
 		_r_obj_cleararray (filter_ids);
@@ -1570,6 +1882,28 @@ static BOOLEAN _wfp_replacefilters (
 		if (ptr_update->app)
 		{
 			current_guids = ptr_update->app->guids;
+
+			if (is_product)
+			{
+				ULONG_PTR index = _wfp_findproductfilters (current_guids);
+
+				if (index != SIZE_MAX && _r_obj_isempty (ptr_update->guids))
+					_r_obj_removelistitem (product_apps, index);
+				else if (index == SIZE_MAX && !_r_obj_isempty (ptr_update->guids))
+					_r_obj_addlistitem (product_apps, _r_obj_reference (ptr_update->app), NULL);
+			}
+			else if (!_wfp_retireproductfilters (current_guids))
+			{
+				// A manual replacement was committed but both attempts to
+				// retire its predecessor failed. Undo the new permits.
+				if (!_r_obj_isempty (ptr_update->guids))
+					_wfp_destroyfilters_array (engine_handle, ptr_update->guids, DBG_ARG_VAR, TRUE);
+
+				ptr_update->app->is_haveerrors = TRUE;
+				is_success = FALSE;
+				continue;
+			}
+
 			ptr_update->app->is_haveerrors = ptr_update->has_error;
 		}
 		else
@@ -1607,7 +1941,10 @@ RestoreSecurity:
 
 		if (ptr_update->app)
 		{
-			ptr_update->app->is_haveerrors = TRUE;
+			// A failed incremental replacement leaves previously committed
+			// filters intact. Keep their error state when rolling back.
+			if (is_full || _r_obj_isempty (ptr_update->app->guids))
+				ptr_update->app->is_haveerrors = TRUE;
 		}
 		else
 		{
@@ -1639,13 +1976,125 @@ CleanupExit:
 	return is_success;
 }
 
+// Hold the image against replacement from verification through commit. Perform
+// signature and package checks before taking the BFE write transaction.
+_Ret_maybenull_
+static HANDLE _wfp_verifyproduct (
+	_In_ PITEM_APP ptr_app
+)
+{
+	PR_STRING path;
+	HANDLE hfile = NULL;
+	BOOLEAN is_temporary;
+
+	if (ptr_app->type != DATA_APP_REGULAR || !_app_isappvalidbinary (ptr_app->original_path) ||
+		!_app_getappinfo (ptr_app, INFO_PATH, &path, sizeof (path)))
+	{
+		return NULL;
+	}
+
+	if (!_r_str_isequal (&path->sr, &ptr_app->original_path->sr, TRUE) ||
+		!(_app_product_identify_ex (path, &is_temporary, &hfile) & ptr_app->product_mask) ||
+		is_temporary != ptr_app->product_temporary || !_app_product_iscurrent (ptr_app))
+	{
+		if (hfile)
+			NtClose (hfile);
+
+		hfile = NULL;
+	}
+
+	_r_obj_dereference (path);
+
+	return hfile;
+}
+
+static BOOLEAN _wfp_replaceappfilters (
+	_In_ HANDLE engine_handle,
+	_In_ PR_LIST apps,
+	_In_ LPCWSTR file_name,
+	_In_ ULONG line
+)
+{
+	PITEM_APP ptr_app;
+	HANDLE hfile;
+	PR_LIST files = NULL;
+	BOOLEAN is_success = FALSE, has_ordinary = FALSE, has_product = FALSE;
+
+	for (ULONG_PTR i = 0; i < _r_obj_getlistsize (apps); i++)
+	{
+		ptr_app = (PITEM_APP)_r_obj_getlistitem (apps, i);
+
+		if (!ptr_app)
+			goto CleanupExit;
+
+		if (!_r_obj_isempty (ptr_app->guids))
+		{
+			if (_wfp_ownsproductfilters (ptr_app->guids))
+				has_product = TRUE;
+			else
+				has_ordinary = TRUE;
+		}
+
+		if (!ptr_app->is_enabled)
+			continue;
+
+		if (!ptr_app->product_mask)
+		{
+			has_ordinary = TRUE;
+			continue;
+		}
+
+		hfile = _wfp_verifyproduct (ptr_app);
+
+		if (!hfile)
+		{
+			ptr_app->is_haveerrors = TRUE;
+			goto CleanupExit;
+		}
+
+		if (!files)
+			files = _r_obj_createlist (0x02, NULL);
+
+		_r_obj_addlistitem (files, hfile, NULL);
+		has_product = TRUE;
+	}
+
+	// A grant batch cannot span two BFE writer sessions. Manual takeovers
+	// and mixed removals go through the ordinary session first.
+	if (has_product && !has_ordinary)
+	{
+		if (!_wfp_openproductengine ())
+			goto CleanupExit;
+
+		engine_handle = product_engine;
+	}
+	else if (files)
+	{
+		goto CleanupExit;
+	}
+
+	is_success = _wfp_replacefilters (engine_handle, apps, NULL, NULL, FALSE, FALSE, DBG_ARG_VAR);
+
+CleanupExit:
+
+	if (files)
+	{
+		for (ULONG_PTR i = 0; i < _r_obj_getlistsize (files); i++)
+			NtClose (_r_obj_getlistitem (files, i));
+
+		_r_obj_dereference (files);
+	}
+
+	return is_success;
+}
+
 static BOOLEAN _wfp_installfilters (
 	_In_ HANDLE engine_handle
 )
 {
 	PITEM_APP ptr_app = NULL;
 	PITEM_RULE ptr_rule;
-	PR_LIST apps, rules;
+	PR_LIST apps, rules, product;
 	ENUM_INSTALL_TYPE install_type;
 	ULONG_PTR enum_key = 0;
 	BOOLEAN is_changing_lifetime, is_success;
@@ -1681,10 +2130,33 @@ static BOOLEAN _wfp_installfilters (
 	install_type = config.is_filterstemporary ? INSTALL_ENABLED_TEMPORARY : INSTALL_ENABLED;
 	is_changing_lifetime = (_wfp_isproviderinstalled (engine_handle) != install_type) ||
 		(_wfp_issublayerinstalled (engine_handle) != install_type);
-	is_success = _wfp_replacefilters (engine_handle, apps, rules, NULL, TRUE, is_changing_lifetime, DBG_ARG);
+	is_success = _wfp_closeproductengine () &&
+		_wfp_replacefilters (engine_handle, apps, rules, NULL, TRUE, is_changing_lifetime, DBG_ARG);
 
 	_app_setprovidersecurity (engine_handle, &GUID_WfpProvider, TRUE);
 	_app_setsublayersecurity (engine_handle, &GUID_WfpSublayer, TRUE);
+
+	if (is_success)
+	{
+		product = _r_obj_createlist (1, NULL);
+
+		for (ULONG_PTR i = 0; i < _r_obj_getlistsize (apps); i++)
+		{
+			ptr_app = (PITEM_APP)_r_obj_getlistitem (apps, i);
+
+			if (!ptr_app->is_enabled || !ptr_app->product_mask)
+				continue;
+
+			_r_obj_addlistitem (product, ptr_app, NULL);
+
+			if (!_wfp_replaceappfilters (engine_handle, product, DBG_ARG))
+				ptr_app->is_haveerrors = TRUE;
+
+			_r_obj_clearlist (product);
+		}
+
+		_r_obj_dereference (product);
+	}
 
 	_r_queuedlock_releaseexclusive (&lock_transaction);
 
@@ -1742,7 +2214,7 @@ BOOLEAN _wfp_createappfilters (
 	if (install_type != INSTALL_DISABLED && !_r_obj_isempty (apps))
 	{
 		config.is_filterstemporary = (install_type == INSTALL_ENABLED_TEMPORARY);
-		is_success = _wfp_replacefilters (engine_handle, apps, NULL, NULL, FALSE, FALSE, DBG_ARG_VAR);
+		is_success = _wfp_replaceappfilters (engine_handle, apps, DBG_ARG_VAR);
 	}
 
 	_r_queuedlock_releaseexclusive (&lock_transaction);
@@ -1758,27 +2230,50 @@ BOOLEAN _wfp_updatecheckeditems (
 )
 {
 	FWPM_PROVIDER0 *provider;
+	PITEM_APP ptr_app;
 	ULONG status, flags;
 
 	status = FwpmProviderGetByKey0 (engine_handle, &GUID_WfpProvider, &provider);
 
-	if (status == FWP_E_PROVIDER_NOT_FOUND)
-		return TRUE;
-
-	if (status != ERROR_SUCCESS)
+	if (status == ERROR_SUCCESS)
+	{
+		flags = provider->flags;
+		FwpmFreeMemory0 ((PVOID_PTR)&provider);
+	}
+	else if (status == FWP_E_PROVIDER_NOT_FOUND)
+	{
+		flags = FWPM_PROVIDER_FLAG_DISABLED;
+	}
+	else
 	{
 		_r_log (LOG_LEVEL_ERROR, &GUID_TrayIcon, L"FwpmProviderGetByKey0", NULL, status);
 		return FALSE;
 	}
 
-	flags = provider->flags;
-	FwpmFreeMemory0 ((PVOID_PTR)&provider);
-
 	if (flags & FWPM_PROVIDER_FLAG_DISABLED)
-		return TRUE;
+	{
+		// Manual profile edits are available offline. An automatic permit
+		// cannot be acknowledged without an active provider.
+		if (is_app)
+		{
+			for (ULONG_PTR i = 0; i < _r_obj_getlistsize (items); i++)
+			{
+				ptr_app = (PITEM_APP)_r_obj_getlistitem (items, i);
+
+				if (!ptr_app || (ptr_app->is_enabled && (ptr_app->product_mask || ptr_app->auto_owner)))
+					return FALSE;
+			}
+		}
+
+		return _wfp_closeproductengine ();
+	}
 
 	config.is_filterstemporary = !(flags & FWPM_PROVIDER_FLAG_PERSISTENT);
-	return _wfp_replacefilters (engine_handle, is_app ? items : NULL, is_app ? NULL : items, NULL, FALSE, FALSE, DBG_ARG);
+
+	if (is_app)
+		return _wfp_replaceappfilters (engine_handle, items, DBG_ARG);
+
+	return _wfp_replacefilters (engine_handle, NULL, items, NULL, FALSE, FALSE, DBG_ARG);
 }
 
 // The caller holds lock_transaction while changing the associated rules.
@@ -1981,6 +2476,10 @@ static BOOLEAN _wfp_removeallfilters (
 
 	_r_queuedlock_acquireexclusive (&lock_transaction);
 
+	// Release dynamic references before enumerating or deleting policy objects.
+	if (!_wfp_closeproductengine ())
+		goto CleanupExit;
+
 	status = _wfp_dumpfilters (engine_handle, &GUID_WfpProvider, &filters);
 
 	if (status != ERROR_SUCCESS && status != ERROR_NOT_FOUND)
@@ -2051,10 +2550,18 @@ BOOLEAN _wfp_uninitialize (
 )
 {
 	FWP_VALUE0 val = {0};
+	BOOLEAN is_success = TRUE;
 	ULONG status;
 
-	if (is_full && !_wfp_removeallfilters (engine_handle))
-		return FALSE;
+	if (is_full)
+	{
+		if (!_wfp_removeallfilters (engine_handle))
+			return FALSE;
+	}
+	else
+	{
+		is_success = _wfp_clearproductfilters ();
+	}
 
 	if (config.is_neteventset)
 	{
@@ -2072,7 +2579,7 @@ BOOLEAN _wfp_uninitialize (
 		}
 	}
 
-	return TRUE;
+	return is_success;
 }
 
 BOOLEAN _wfp_enablefilters (

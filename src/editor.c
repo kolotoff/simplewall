@@ -1863,18 +1863,12 @@ INT_PTR CALLBACK EditorProc (
 					}
 					else
 					{
-						context->ptr_app->is_haveerrors = FALSE; // reset errors
-						if (is_enabled != context->initial_enabled)
+						if (is_enabled != context->initial_enabled &&
+							!_app_manual_decide (_r_app_gethwnd (), context->ptr_app, is_enabled, !!context->ptr_app->is_silent, 0))
 						{
-							if (_app_istimerset (context->ptr_app))
-								_app_timer_reset (NULL, context->ptr_app, !is_enabled);
-
-							context->ptr_app->is_enabled = is_enabled;
+							_r_show_message (hwnd, MB_OK | MB_ICONERROR, NULL, _r_locale_getstring (IDS_AUTO_FAILED));
+							break;
 						}
-
-						rules = _r_obj_createlist (1, NULL);
-
-						_r_obj_addlistitem (rules, context->ptr_app, NULL);
 
 						// comment
 						string = _r_ctrl_getstring (hpage_general, IDC_APP_COMMENT_ID);
