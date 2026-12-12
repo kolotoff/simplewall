@@ -28,9 +28,6 @@ static ULONG checks;
 		} \
 	} while (0)
 
-#include "product-policy.h"
-#include "product-filters.h"
-
 static BOOLEAN contains (
 	_In_ PR_LIST paths,
 	_In_ PR_STRING path
@@ -247,21 +244,77 @@ static VOID check_discovery (
 		verified[0], verified[1], verified[2], verified[3], verified[4], verified[5]);
 }
 
+static INT_PTR CALLBACK test_dialog (
+	_In_ HWND hwnd,
+	_In_ UINT msg,
+	_In_ WPARAM wparam,
+	_In_ LPARAM lparam
+)
+{
+	return FALSE;
+}
+
+// Load only the resources of the built image. The test process uses its own
+// empty window procedure and never executes simplewall's entry point.
+static VOID check_resources (
+	_In_ LPCWSTR image
+)
+{
+	WCHAR buffer[512];
+	HMODULE module;
+	HMENU menu;
+	HWND dialog;
+
+	module = LoadLibraryExW (image, NULL, LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE | LOAD_LIBRARY_AS_IMAGE_RESOURCE);
+	EXPECT (module != NULL, L"Map application resources");
+
+	if (!module)
+		return;
+
+	for (UINT id = IDS_PRODUCT_PERMISSIONS; id <= IDS_AUTO_DENIED; id++)
+		EXPECT (LoadStringW (module, id, buffer, RTL_NUMBER_OF (buffer)) > 0, L"English resource");
+
+	menu = LoadMenuW (module, MAKEINTRESOURCE (IDM_MAIN));
+	EXPECT (menu && GetMenuState (GetSubMenu (menu, 1), IDM_PRODUCT_PERMISSIONS, MF_BYCOMMAND) != UINT_MAX, L"Edit menu");
+
+	if (menu)
+		DestroyMenu (menu);
+
+	dialog = CreateDialogParamW (module, MAKEINTRESOURCE (IDD_PRODUCT_PERMISSIONS), NULL, test_dialog, 0);
+	EXPECT (dialog && !IsWindowVisible (dialog), L"Hidden product dialog");
+
+	if (dialog)
+	{
+		for (INT id = IDC_PRODUCT_SCOPE; id <= IDC_PRODUCT_REVOKE; id++)
+			EXPECT (GetDlgItem (dialog, id) != NULL, L"Product dialog control");
+
+		EXPECT (GetDlgItem (dialog, IDOK) && GetDlgItem (dialog, IDCANCEL), L"Save and close controls");
+		DestroyWindow (dialog);
+	}
+
+	FreeLibrary (module);
+}
+
+#include "product-policy.h"
+#include "product-filters.h"
+
 int wmain (int argc, wchar_t **argv)
 {
 	PR_LIST paths;
 	PR_STRING fixture;
 
-	if ((argc != 2 && argc != 3) || FAILED (CoInitializeEx (NULL, COINIT_MULTITHREADED)))
+	if ((argc != 3 && argc != 4) || FAILED (CoInitializeEx (NULL, COINIT_MULTITHREADED)))
 		return 2;
 
 	check_layouts (argv[1]);
+	check_resources (argv[2]);
 
 	fixture = _r_obj_concatstrings (2, argv[1], L"\\fixture1.tmp" DOWNLOAD);
 	check_policy (fixture);
 	check_filters (fixture);
+	check_rebind (fixture);
 	paths = _app_product_discover (PRODUCT_ALL);
-	check_installed (paths, argv[2]);
+	check_installed (paths, argv[3]);
 	check_discovery (paths, fixture);
 	_r_obj_dereference (paths);
 	_r_obj_dereference (fixture);

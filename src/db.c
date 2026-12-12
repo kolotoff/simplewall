@@ -244,6 +244,7 @@ VOID _app_db_parse_app (
 
 				ptr_app->manual_override = _r_xml_getattribute_boolean (&db_info->xml_library, L"manual_override");
 				ptr_app->auto_owner = _r_xml_getattribute_long64 (&db_info->xml_library, L"auto_owner");
+				ptr_app->product_restore = (ULONG)_r_xml_getattribute_long (&db_info->xml_library, L"product_restore");
 				timestamp = _r_xml_getattribute_long64 (&db_info->xml_library, L"timestamp");
 
 				if (timestamp)
@@ -1207,6 +1208,9 @@ VOID _app_db_save_app (
 
 		if (ptr_app->auto_owner)
 			_r_xml_setattribute_long64 (&db_info->xml_library, L"auto_owner", ptr_app->auto_owner);
+
+		if (ptr_app->product_restore && !ptr_app->manual_override && (ptr_app->is_silent || ptr_app->is_undeletable))
+			_r_xml_setattribute_long (&db_info->xml_library, L"product_restore", ptr_app->product_restore);
 
 		if (ptr_app->is_enabled && !ptr_app->product_mask)
 			_r_xml_setattribute_boolean (&db_info->xml_library, L"is_enabled", TRUE);

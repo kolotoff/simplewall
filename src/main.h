@@ -322,6 +322,8 @@ typedef struct _ITEM_APP
 	volatile BOOLEAN is_autorulechecked;
 	R_QUEUED_LOCK decision_lock; // log workers only, never held by the UI thread
 	LONG64 permit_sequence;
+	LONG64 auto_block_owner; // generated mute, recalculated from rules on restart
+	ULONG product_restore; // previous component for a muted/protected row, never authorizes on its own
 	LONG64 auto_owner; // stable ID of the legacy Auto-rule that made this decision
 	ULONG product_mask; // runtime owner of a generated outbound grant, never a permanent app allow
 	BOOLEAN product_temporary;

@@ -296,6 +296,7 @@ BOOLEAN _app_setappinfo (
 
 		case INFO_IS_SILENT:
 		{
+			ptr_app->auto_block_owner = 0;
 			ptr_app->is_silent = (PtrToLong (value) ? TRUE : FALSE);
 
 			if (ptr_app->is_silent)
@@ -2048,7 +2049,7 @@ NTSTATUS _app_profile_load (
 
 	is_update = NT_SUCCESS (status) || needs_defaults;
 
-	if (is_update && !_wfp_clearproductfilters ())
+	if (is_update && (path_custom || !hwnd || !has_profile) && !_wfp_clearproductfilters ())
 	{
 		status = STATUS_UNSUCCESSFUL;
 		is_update = FALSE;
@@ -2065,6 +2066,9 @@ NTSTATUS _app_profile_load (
 			_app_db_parse (&db_info, XML_TYPE_PROFILE);
 
 		internal_status = _app_profile_load_defaults ();
+
+		if (hwnd && !path_custom && has_profile && !_wfp_rebindproductfilters ())
+			status = STATUS_UNSUCCESSFUL;
 
 		// The command-line installer exits immediately, so it cannot expire allowances.
 		if (!hwnd)
@@ -2796,7 +2800,7 @@ BOOLEAN _app_autorules_applydecision (
 		if (!(decision->group & _app_product_getmask ()))
 			goto CleanupExit;
 
-		action = _app_product_action (ptr_app, decision->group, decision->event);
+		action = _app_product_action (ptr_app, decision->group, decision->event, &owner);
 
 		if (action == FWP_ACTION_CONTINUE)
 			goto CleanupExit;
@@ -2809,16 +2813,16 @@ BOOLEAN _app_autorules_applydecision (
 
 		// Respect the matching block just like a regular Auto-rule decision.
 		is_allow = FALSE;
-		owner = 0;
 	}
-	else if ((_app_product_getmask () && (_app_product_scope (ptr_app->real_path) & _app_product_getmask ())) ||
+	else if (ptr_app->is_silent || ptr_app->is_undeletable ||
+		(_app_product_getmask () && (_app_product_scope (ptr_app->real_path) & _app_product_getmask ())) ||
 		!_app_autorules_find (ptr_app, decision->signature, &is_allow, &owner))
 		goto CleanupExit;
 
 	_r_queuedlock_acquireexclusive (&lock_profile);
 	_r_queuedlock_acquireexclusive (&lock_transaction);
 	ptr_app->is_enabled = is_allow;
-	ptr_app->is_silent = !is_allow;
+	ptr_app->auto_block_owner = is_allow ? 0 : owner;
 	ptr_app->auto_owner = is_allow ? owner : 0;
 
 	rules = _r_obj_createlist (1, NULL);
@@ -2834,7 +2838,7 @@ BOOLEAN _app_autorules_applydecision (
 	else
 	{
 		ptr_app->is_enabled = FALSE;
-		ptr_app->is_silent = FALSE;
+		ptr_app->auto_block_owner = 0;
 		ptr_app->auto_owner = 0;
 		ptr_app->decision_reason = IDS_AUTO_FAILED;
 	}
@@ -3100,6 +3104,31 @@ VOID _app_autorules_generatemenu (
 	_r_obj_dereference (ptr_app);
 }
 
+// A rule-generated block silences only default blocks and is never saved
+// as the user's notification preference.
+static VOID _app_autorules_clearblocks (
+	_In_ LONG64 owner
+)
+{
+	PITEM_APP app = NULL;
+	ULONG_PTR key = 0;
+
+	_r_queuedlock_acquireexclusive (&lock_transaction);
+	_r_queuedlock_acquireshared (&lock_apps);
+
+	while (_r_obj_enumhashtablepointer (apps_table, (PVOID_PTR)&app, NULL, &key))
+	{
+		if (owner && app->auto_block_owner == owner)
+		{
+			app->auto_block_owner = 0;
+			app->decision_reason = IDS_AUTO_REVOKED;
+		}
+	}
+
+	_r_queuedlock_releaseshared (&lock_apps);
+	_r_queuedlock_releaseexclusive (&lock_transaction);
+}
+
 // Creates an auto rule from the app shown in the notification window and
 // applies it right away to that app, to every other pending notification it
 // covers, and to every undecided app already in the list.
@@ -3158,13 +3187,20 @@ BOOLEAN _app_autorules_createfromnotify (
 	if (!ptr_rule)
 		return FALSE;
 
-	if (!is_allow)
+	if (is_allow)
+	{
+		_app_autorules_clearblocks (ptr_rule->rule_id);
+		_app_product_schedule (_r_app_gethwnd ());
+	}
+	else
 	{
 		HWND hmain = _r_app_gethwnd ();
 
 		if (!_app_product_revoke (hmain, 0, ptr_rule->rule_id))
 		{
+			_r_queuedlock_acquireexclusive (&lock_autorules);
 			ptr_rule->is_allow = TRUE;
+			_r_queuedlock_releaseexclusive (&lock_autorules);
 			_r_show_message (hwnd, MB_OK | MB_ICONERROR, NULL, _r_locale_getstring (IDS_PRODUCT_ERROR));
 			return FALSE;
 		}
@@ -3305,6 +3341,12 @@ VOID _app_autorules_removefrommenu (
 		return;
 	}
 
+	LONG64 owner = rule->rule_id;
+
 	if (_app_autorules_remove (index))
+	{
+		_app_autorules_clearblocks (owner);
 		_app_profile_save (hwnd);
+		_app_product_schedule (hwnd);
+	}
 }

@@ -171,6 +171,28 @@ static BOOLEAN _wfp_ownsproductfilters (
 	return _wfp_findproductfilters (guids) != SIZE_MAX;
 }
 
+// An ordinary transaction can see dynamic filters in the provider dump.
+// Only their owning session may replace or delete them.
+static BOOLEAN _wfp_isproductkey (
+	_In_ LPCGUID key
+)
+{
+	PITEM_APP app;
+
+	for (ULONG_PTR i = 0; product_apps && i < _r_obj_getlistsize (product_apps); i++)
+	{
+		app = _r_obj_getlistitem (product_apps, i);
+
+		for (ULONG_PTR j = 0; j < _r_obj_getarraysize (app->guids); j++)
+		{
+			if (IsEqualGUID (key, (LPCGUID)_r_obj_getarrayitem (app->guids, j)))
+				return TRUE;
+		}
+	}
+
+	return FALSE;
+}
+
 static BOOLEAN _wfp_openproductengine ()
 {
 	FWPM_SESSION0 session = {0};
@@ -1719,6 +1741,66 @@ static BOOLEAN _wfp_retireproductfilters (
 	return _wfp_closeproductengine ();
 }
 
+// On a refresh of the current profile, transfer live permits to the new
+// records only when both the selected policy and file identity still match.
+// Profile imports and resets always tear down the old session instead.
+BOOLEAN _wfp_rebindproductfilters ()
+{
+	PITEM_APP old, app;
+	PR_ARRAY guids;
+	BOOLEAN created, success = TRUE;
+
+	_r_queuedlock_acquireexclusive (&lock_transaction);
+
+	for (ULONG_PTR i = product_apps ? _r_obj_getlistsize (product_apps) : 0; i && product_apps; i--)
+	{
+		old = _r_obj_getlistitem (product_apps, i - 1);
+		app = NULL;
+		created = FALSE;
+
+		if (_app_product_iscurrent (old) && _app_product_scope (old->original_path) == old->product_mask &&
+			!_app_product_blockowner (old, old->product_mask))
+		{
+			app = _app_getappitem (old->app_hash);
+
+			if (!app)
+			{
+				app = _app_addapplication (NULL, DATA_APP_REGULAR, old->original_path, NULL, NULL);
+				created = TRUE;
+			}
+		}
+
+		if (app && _app_auto_eligible_locked (app) && _r_obj_isempty (app->guids) &&
+			_r_str_isequal (&app->original_path->sr, &old->original_path->sr, TRUE) &&
+			((!app->is_silent && !app->is_undeletable) || app->product_restore == old->product_mask))
+		{
+			guids = app->guids;
+			app->guids = old->guids;
+			old->guids = guids;
+			app->is_enabled = TRUE;
+			app->product_mask = app->product_restore = old->product_mask;
+			app->product_discovered = created;
+			app->product_temporary = old->product_temporary;
+			app->product_expiry = old->product_expiry;
+			app->product_file = old->product_file;
+			app->permit_sequence = old->permit_sequence;
+			app->decision_reason = old->decision_reason;
+			_r_obj_setlistitem (product_apps, i - 1, _r_obj_reference (app));
+		}
+		else if (!_wfp_retireproductfilters (old->guids))
+		{
+			success = FALSE;
+		}
+
+		if (app)
+			_r_obj_dereference (app);
+	}
+
+	_r_queuedlock_releaseexclusive (&lock_transaction);
+
+	return success;
+}
+
 static BOOLEAN _wfp_replacefilters (
 	_In_ HANDLE engine_handle,
 	_In_opt_ PR_LIST apps,
@@ -1781,6 +1863,9 @@ static BOOLEAN _wfp_replacefilters (
 		if (i < app_count)
 		{
 			update.app = (PITEM_APP)_r_obj_getlistitem (apps, i);
+			if (is_full && update.app->product_mask)
+				continue;
+
 			current_guids = update.app->guids;
 		}
 		else
@@ -1817,14 +1902,6 @@ static BOOLEAN _wfp_replacefilters (
 
 		if (ptr_update->app ? !ptr_update->app->is_enabled : !ptr_update->rule->is_enabled)
 			continue;
-
-		// Product grants require the committed provider and sublayer. Revalidate
-		// and install each independently after the ordinary full transaction.
-		if (is_full && ptr_update->app && ptr_update->app->product_mask)
-		{
-			ptr_update->has_error = TRUE;
-			continue;
-		}
 
 		ptr_update->guids = _r_obj_createarray (sizeof (GUID), 0x02, NULL);
 
@@ -1993,7 +2070,7 @@ static HANDLE _wfp_verifyproduct (
 		return NULL;
 	}
 
-	if (_app_product_denied (ptr_app, ptr_app->product_mask) || _app_isapphaverule (ptr_app->app_hash, TRUE) ||
+	if (_app_product_blockowner (ptr_app, ptr_app->product_mask) || _app_isapphaverule (ptr_app->app_hash, TRUE) ||
 		!_r_str_isequal (&path->sr, &ptr_app->original_path->sr, TRUE) ||
 		!(_app_product_identify_ex (path, &is_temporary, &hfile) & ptr_app->product_mask) ||
 		is_temporary != ptr_app->product_temporary || !_app_product_iscurrent (ptr_app))
@@ -2131,13 +2208,16 @@ static BOOLEAN _wfp_installfilters (
 	install_type = config.is_filterstemporary ? INSTALL_ENABLED_TEMPORARY : INSTALL_ENABLED;
 	is_changing_lifetime = (_wfp_isproviderinstalled (engine_handle) != install_type) ||
 		(_wfp_issublayerinstalled (engine_handle) != install_type);
-	is_success = _wfp_closeproductengine () &&
+
+	// Keep live product permits throughout a normal refresh, including
+	// rollback. Changing the provider lifetime requires removing dependents.
+	is_success = (!is_changing_lifetime || _wfp_closeproductengine ()) &&
 		_wfp_replacefilters (engine_handle, apps, rules, NULL, TRUE, is_changing_lifetime, DBG_ARG);
 
 	_app_setprovidersecurity (engine_handle, &GUID_WfpProvider, TRUE);
 	_app_setsublayersecurity (engine_handle, &GUID_WfpSublayer, TRUE);
 
-	if (is_success)
+	if (is_success || (is_changing_lifetime && !product_engine && _wfp_isproviderinstalled (engine_handle) != INSTALL_DISABLED))
 	{
 		product = _r_obj_createlist (1, NULL);
 
@@ -2151,9 +2231,16 @@ static BOOLEAN _wfp_installfilters (
 			_r_obj_addlistitem (product, ptr_app, NULL);
 
 			if (!_wfp_replaceappfilters (engine_handle, product, DBG_ARG))
-				ptr_app->is_haveerrors = TRUE;
+			{
+				// Verification failure invalidates even a previously committed
+				// grant. A failed replacement transaction keeps its old pair.
+				if (ptr_app->is_haveerrors && !_wfp_retireproductfilters (ptr_app->guids))
+					is_success = FALSE;
+			}
 			else
+			{
 				ptr_app->permit_sequence = _InterlockedCompareExchange64 (&log_event_sequence, 0, 0);
+			}
 
 			_r_obj_clearlist (product);
 		}
@@ -2439,7 +2526,7 @@ ULONG _wfp_dumpfilters (
 		if (!filter || !filter->providerKey)
 			continue;
 
-		if (IsEqualGUID (filter->providerKey, provider_id))
+		if (IsEqualGUID (filter->providerKey, provider_id) && !_wfp_isproductkey (&filter->filterKey))
 			_r_obj_addarrayitem (guids, &filter->filterKey, NULL);
 	}
 

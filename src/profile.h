@@ -323,10 +323,11 @@ BOOLEAN _app_product_isgenerated (
 FWP_ACTION_TYPE _app_product_action (
 	_In_ PITEM_APP ptr_app,
 	_In_ ULONG group,
-	_In_opt_ PITEM_LOG event
+	_In_opt_ PITEM_LOG event,
+	_Out_ PLONG64 owner
 );
 
-BOOLEAN _app_product_denied (
+LONG64 _app_product_blockowner (
 	_In_ PITEM_APP ptr_app,
 	_In_ ULONG group
 );
@@ -346,6 +347,10 @@ BOOLEAN _app_product_revoke (
 
 VOID _app_recordmanual (
 	_Inout_ PITEM_APP ptr_app
+);
+
+BOOLEAN _app_auto_eligible_locked (
+	_In_ PITEM_APP ptr_app
 );
 
 BOOLEAN _app_auto_eligible (

@@ -106,7 +106,8 @@ BOOLEAN _app_notify_addobject (
 
 	notification_timeout = _r_config_getlong64 (L"NotificationsTimeout", NOTIFY_TIMEOUT_DEFAULT, NULL);
 	current_time = _r_unixtime_now ();
-	if (ptr_app->is_silent || _app_auto_covered (ptr_app, ptr_log) || (notification_timeout > 0 && current_time - ptr_app->last_notify <= notification_timeout))
+	if (ptr_app->is_silent || (ptr_app->auto_block_owner && ptr_log->is_default_block) ||
+		_app_auto_covered (ptr_app, ptr_log) || (notification_timeout > 0 && current_time - ptr_app->last_notify <= notification_timeout))
 	{
 		_r_obj_dereference (ptr_app);
 		return FALSE;

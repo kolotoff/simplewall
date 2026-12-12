@@ -41,12 +41,24 @@ VOID _app_recordmanual (
 )
 {
 	ptr_app->manual_override = TRUE;
+	ptr_app->auto_block_owner = 0;
+	ptr_app->product_restore = 0;
 	ptr_app->product_mask = 0;
 	ptr_app->product_temporary = FALSE;
 	ptr_app->product_discovered = FALSE;
 	ptr_app->auto_owner = 0;
 	ptr_app->decision_reason = 0;
 	ptr_app->permit_sequence = ptr_app->is_enabled ? _InterlockedCompareExchange64 (&log_event_sequence, 0, 0) : 0;
+}
+
+BOOLEAN _app_auto_eligible_locked (
+	_In_ PITEM_APP ptr_app
+)
+{
+	return ptr_app->type == DATA_APP_REGULAR && !ptr_app->manual_override && !ptr_app->is_enabled &&
+		!ptr_app->auto_block_owner && !_app_istimerset (ptr_app) &&
+		((!ptr_app->is_silent && !ptr_app->is_undeletable) || (ptr_app->product_restore & _app_product_getmask ())) &&
+		!_app_isapphaverule (ptr_app->app_hash, TRUE);
 }
 
 BOOLEAN _app_auto_eligible (
@@ -58,9 +70,7 @@ BOOLEAN _app_auto_eligible (
 	// Rule membership changes use lock_transaction. Take the same lock only
 	// for this snapshot, never while dispatching work to the UI.
 	_r_queuedlock_acquireshared (&lock_transaction);
-	eligible = ptr_app->type == DATA_APP_REGULAR && !ptr_app->manual_override && !ptr_app->is_enabled &&
-		!ptr_app->is_silent && !ptr_app->is_undeletable && !_app_istimerset (ptr_app) &&
-		!_app_isapphaverule (ptr_app->app_hash, TRUE);
+	eligible = _app_auto_eligible_locked (ptr_app);
 	_r_queuedlock_releaseshared (&lock_transaction);
 
 	return eligible;
@@ -123,14 +133,14 @@ BOOLEAN _app_product_iscurrent (
 }
 
 // A deny Auto-rule must win over a product permission, including on discovery.
-BOOLEAN _app_product_denied (
+LONG64 _app_product_blockowner (
 	_In_ PITEM_APP ptr_app,
 	_In_ ULONG group
 )
 {
 	PITEM_AUTORULE rule;
 	LPWSTR publisher = (group & PRODUCT_VS_MASK) ? PRODUCT_SIGNER_VS : PRODUCT_SIGNER_CODEX;
-	BOOLEAN denied = FALSE;
+	LONG64 owner = 0;
 
 	// The signer required by this group is checked again at filter creation.
 	// Inspect all denies, even when an earlier folder allow also matches.
@@ -146,23 +156,26 @@ BOOLEAN _app_product_denied (
 		if ((rule->publisher && _r_str_isequal2 (&rule->publisher->sr, publisher, TRUE)) ||
 			(rule->path_expanded && _r_str_match (ptr_app->real_path->buffer, rule->path_expanded->buffer, TRUE)))
 		{
-			denied = TRUE;
+			owner = rule->rule_id;
 			break;
 		}
 	}
 
 	_r_queuedlock_releaseshared (&lock_autorules);
 
-	return denied;
+	return owner;
 }
 
 FWP_ACTION_TYPE _app_product_action (
 	_In_ PITEM_APP ptr_app,
 	_In_ ULONG group,
-	_In_opt_ PITEM_LOG event
+	_In_opt_ PITEM_LOG event,
+	_Out_ PLONG64 owner
 )
 {
-	if (_app_product_denied (ptr_app, group))
+	*owner = _app_product_blockowner (ptr_app, group);
+
+	if (*owner)
 		return FWP_ACTION_BLOCK;
 
 	if (event && event->direction != FWP_DIRECTION_OUTBOUND)
@@ -182,7 +195,8 @@ BOOLEAN _app_product_grant (
 	BOOLEAN applied;
 
 	if (!(_app_product_getmask () & group) || !_app_auto_eligible (ptr_app) ||
-		!_wfp_isfiltersinstalled () || _app_product_denied (ptr_app, group))
+		((ptr_app->is_silent || ptr_app->is_undeletable) && ptr_app->product_restore != group) ||
+		!_wfp_isfiltersinstalled () || _app_product_blockowner (ptr_app, group))
 	{
 		ptr_app->decision_reason = IDS_AUTO_SKIPPED;
 		return FALSE;
@@ -211,6 +225,7 @@ BOOLEAN _app_product_grant (
 
 		if (applied)
 		{
+			ptr_app->product_restore = group;
 			ptr_app->permit_sequence = _InterlockedCompareExchange64 (&log_event_sequence, 0, 0);
 			ptr_app->decision_reason = is_temporary ? IDS_AUTO_TEMP : IDS_AUTO_PRODUCT;
 		}
@@ -441,7 +456,7 @@ VOID _app_product_schedule (
 		_r_queuedlock_releaseshared (&lock_transaction);
 
 		if (missing || !_app_product_iscurrent (app) || _app_isapphaverule (app->app_hash, TRUE) ||
-			_app_product_denied (app, app->product_mask))
+			_app_product_blockowner (app, app->product_mask))
 			_r_obj_addlistitem (stale, app, NULL);
 		else
 			_app_notify_reconcile (app);

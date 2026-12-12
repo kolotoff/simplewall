@@ -59,6 +59,57 @@ static ULONG record_filter (
 	record_filter (cond, count, layer, action, guids)
 #include "product-filters.inc"
 
+static PR_LIST product_apps;
+static BOOLEAN retired;
+
+#define _app_product_scope(path) PRODUCT_CLI
+#define _app_product_blockowner(app, group) 0
+#define _app_addapplication(hwnd, type, path, display, real) NULL
+#define _wfp_retireproductfilters(guids) (retired = TRUE)
+#include "product-rebind.inc"
+#undef _app_product_scope
+#undef _app_product_blockowner
+#undef _app_addapplication
+#undef _wfp_retireproductfilters
+
+static VOID check_rebind (
+	_In_ PR_STRING path
+)
+{
+	PITEM_APP old = _r_obj_allocate (sizeof (ITEM_APP), NULL);
+	PITEM_APP replacement = _r_obj_allocate (sizeof (ITEM_APP), NULL);
+	PR_ARRAY active = _r_obj_createarray (sizeof (GUID), 2, NULL);
+	PR_ARRAY empty = _r_obj_createarray (sizeof (GUID), 2, NULL);
+	GUID key = {1}, other = {2};
+
+	_r_obj_addarrayitem (active, &key, NULL);
+	_app_product_loadmask (PRODUCT_CLI);
+	test_app = replacement;
+	old->original_path = replacement->original_path = path;
+	old->app_hash = replacement->app_hash = 42;
+	old->type = replacement->type = DATA_APP_REGULAR;
+	old->product_mask = replacement->product_restore = PRODUCT_CLI;
+	old->is_enabled = TRUE;
+	old->permit_sequence = 85;
+	replacement->is_silent = TRUE;
+	old->guids = active;
+	replacement->guids = empty;
+	EXPECT (_app_product_filestamp (path, &old->product_file), L"Existing file");
+	product_apps = _r_obj_createlist (1, &_r_obj_dereference);
+	_r_obj_addlistitem (product_apps, old, NULL);
+	EXPECT (_wfp_isproductkey (&key) && !_wfp_isproductkey (&other), L"Separate ordinary and dynamic keys");
+	EXPECT (_wfp_rebindproductfilters () && !retired, L"Refresh preserves unchanged grant");
+	EXPECT (replacement->guids == active && replacement->is_enabled && replacement->permit_sequence == 85, L"Transfer grant");
+	EXPECT (_r_obj_getlistitem (product_apps, 0) == replacement && _wfp_isproductkey (&key), L"New record owns keys");
+	_app_product_loadmask (0);
+	EXPECT (_wfp_rebindproductfilters () && retired, L"Withdraw excluded grant on refresh");
+
+	_r_obj_clearreference ((PVOID_PTR)&product_apps);
+	_r_obj_dereference (replacement);
+	_r_obj_dereference (active);
+	_r_obj_dereference (empty);
+}
+
 static VOID check_filters (
 	_In_ PR_STRING path
 )

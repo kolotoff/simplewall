@@ -61,6 +61,7 @@ static VOID check_policy (
 {
 	ITEM_AUTORULE folder = {0}, publisher = {0};
 	ITEM_APP app = {0};
+	LONG64 owner;
 	ITEM_LOG event = {0};
 	char future[] = "<root><product_permissions version=\"2\"><selection groups=\"1\"/></product_permissions></root>";
 	char invalid[] = "<root><product_permissions version=\"1\"><selection groups=\"65\"/></product_permissions></root>";
@@ -74,20 +75,22 @@ static VOID check_policy (
 	app.type = DATA_APP_REGULAR;
 	app.real_path = app.original_path = event.path = path;
 	autorules_list = _r_obj_createlist (2, NULL);
+	folder.rule_id = 61;
+	publisher.rule_id = 63;
 	folder.is_allow = TRUE;
 	folder.path_expanded = _r_obj_createstring (L"*.exe");
 	publisher.publisher = _r_obj_createstring (PRODUCT_SIGNER_CODEX);
 	_r_obj_addlistitem (autorules_list, &folder, NULL);
 	_r_obj_addlistitem (autorules_list, &publisher, NULL);
-	EXPECT (_app_product_denied (&app, PRODUCT_CLI), L"Publisher deny overrides folder allow");
-	EXPECT (!_app_product_denied (&app, PRODUCT_VS), L"Unrelated signer");
+	EXPECT (_app_product_blockowner (&app, PRODUCT_CLI) == 63, L"Publisher deny overrides folder allow");
+	EXPECT (!_app_product_blockowner (&app, PRODUCT_VS), L"Unrelated signer");
 	event.direction = FWP_DIRECTION_INBOUND;
-	EXPECT (_app_product_action (&app, PRODUCT_CLI, &event) == FWP_ACTION_BLOCK, L"Inbound publisher block");
-	EXPECT (_app_product_action (&app, PRODUCT_VS, &event) == FWP_ACTION_CONTINUE, L"No inbound permit");
+	EXPECT (_app_product_action (&app, PRODUCT_CLI, &event, &owner) == FWP_ACTION_BLOCK && owner == 63, L"Inbound publisher block");
+	EXPECT (_app_product_action (&app, PRODUCT_VS, &event, &owner) == FWP_ACTION_CONTINUE, L"No inbound permit");
 	event.direction = FWP_DIRECTION_OUTBOUND;
-	EXPECT (_app_product_action (&app, PRODUCT_VS, &event) == FWP_ACTION_PERMIT, L"Outbound product");
+	EXPECT (_app_product_action (&app, PRODUCT_VS, &event, &owner) == FWP_ACTION_PERMIT, L"Outbound product");
 	folder.is_allow = FALSE;
-	EXPECT (_app_product_denied (&app, PRODUCT_VS), L"Folder deny");
+	EXPECT (_app_product_blockowner (&app, PRODUCT_VS) == 61, L"Folder deny");
 	_r_obj_dereference (publisher.publisher);
 	_r_obj_dereference (folder.path_expanded);
 	_r_obj_clearreference ((PVOID_PTR)&autorules_list);
@@ -114,9 +117,31 @@ static VOID check_policy (
 	has_timer = FALSE;
 	app.is_silent = TRUE;
 	EXPECT (!_app_auto_eligible (&app), L"Silent app");
-	app.is_silent = FALSE;
-
+	app.product_restore = PRODUCT_CLI;
+	_app_product_loadmask (PRODUCT_DAEMON);
+	EXPECT (!_app_auto_eligible (&app), L"Restore needs consent");
 	_app_product_loadmask (PRODUCT_CLI);
+	EXPECT (_app_auto_eligible (&app), L"Muted product can reverify");
+	app.is_silent = FALSE;
+	app.is_undeletable = TRUE;
+	EXPECT (_app_auto_eligible (&app), L"Protected product can reverify");
+	app.is_undeletable = FALSE;
+	app.auto_block_owner = 63;
+	EXPECT (!_app_auto_eligible (&app), L"Active Auto-rule block");
+
+	apps_table = _r_obj_createhashtablepointer (2);
+	PITEM_APP blocked = _r_obj_allocate (sizeof (ITEM_APP), NULL);
+	blocked->auto_block_owner = 63;
+	blocked->is_silent = TRUE;
+	_r_obj_addhashtablepointer (apps_table, 42, blocked);
+	_app_autorules_clearblocks (61);
+	EXPECT (blocked->auto_block_owner == 63, L"Keep unrelated block");
+	_app_autorules_clearblocks (63);
+	EXPECT (!blocked->auto_block_owner && blocked->is_silent, L"Keep independent notification preference");
+	_r_obj_clearreference ((PVOID_PTR)&apps_table);
+	app.auto_block_owner = 0;
+	EXPECT (_app_auto_eligible (&app), L"Block removed");
+
 	app.product_mask = PRODUCT_CLI;
 	EXPECT (_app_product_filestamp (path, &app.product_file), L"Stamp");
 	EXPECT (_app_product_iscurrent (&app), L"Unchanged");

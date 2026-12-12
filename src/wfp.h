@@ -44,6 +44,8 @@ BOOLEAN _wfp_isfiltersinstalled ();
 
 BOOLEAN _wfp_clearproductfilters ();
 
+BOOLEAN _wfp_rebindproductfilters ();
+
 BOOLEAN _wfp_apphaspermit (
 	_In_ PITEM_APP ptr_app,
 	_In_ FWP_DIRECTION direction,
