@@ -56,6 +56,10 @@ BOOLEAN _app_notify_addobject (
 	_In_ PITEM_LOG ptr_log
 );
 
+VOID _app_notify_reconcile (
+	_Inout_ PITEM_APP ptr_app
+);
+
 VOID _app_notify_freeobject (
 	_In_opt_ HWND hwnd,
 	_Inout_ PITEM_APP ptr_app

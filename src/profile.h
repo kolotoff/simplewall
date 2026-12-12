@@ -299,7 +299,8 @@ VOID _app_product_loadmask (
 BOOLEAN _app_product_setmask (
 	_In_ HWND hwnd,
 	_In_ ULONG mask,
-	_In_ ULONG app_hash
+	_In_ ULONG app_hash,
+	_Out_ PBOOLEAN is_applied
 );
 
 VOID _app_product_schedule (
@@ -313,6 +314,11 @@ VOID _app_product_scanresult (
 
 BOOLEAN _app_product_iscurrent (
 	_In_ PITEM_APP ptr_app
+);
+
+BOOLEAN _app_product_denied (
+	_In_ PITEM_APP ptr_app,
+	_In_ ULONG group
 );
 
 BOOLEAN _app_product_grant (

@@ -1993,7 +1993,8 @@ static HANDLE _wfp_verifyproduct (
 		return NULL;
 	}
 
-	if (!_r_str_isequal (&path->sr, &ptr_app->original_path->sr, TRUE) ||
+	if (_app_product_denied (ptr_app, ptr_app->product_mask) || _app_isapphaverule (ptr_app->app_hash, TRUE) ||
+		!_r_str_isequal (&path->sr, &ptr_app->original_path->sr, TRUE) ||
 		!(_app_product_identify_ex (path, &is_temporary, &hfile) & ptr_app->product_mask) ||
 		is_temporary != ptr_app->product_temporary || !_app_product_iscurrent (ptr_app))
 	{
@@ -2151,6 +2152,8 @@ static BOOLEAN _wfp_installfilters (
 
 			if (!_wfp_replaceappfilters (engine_handle, product, DBG_ARG))
 				ptr_app->is_haveerrors = TRUE;
+			else
+				ptr_app->permit_sequence = _InterlockedCompareExchange64 (&log_event_sequence, 0, 0);
 
 			_r_obj_clearlist (product);
 		}
@@ -2658,7 +2661,8 @@ VOID NTAPI _wfp_applythread (
 
 	_r_freelist_deleteitem (&context_free_list, context);
 	_r_queuedlock_releaseshared (&lock_apply);
-	_InterlockedDecrement (&wfp_pending);
+	if (!_InterlockedDecrement (&wfp_pending) && hwnd && _app_product_getmask ())
+		PostMessageW (hwnd, WM_TIMER, TIMER_PRODUCT_SCAN, 0);
 }
 
 BOOLEAN _wfp_firewallenable (

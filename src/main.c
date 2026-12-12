@@ -2231,6 +2231,19 @@ INT_PTR CALLBACK DlgProc (
 			return TRUE;
 		}
 
+		case WM_APP_PERMIT_CHECK:
+		{
+			PITEM_APP app = _app_getappitem ((ULONG)wparam);
+
+			if (app)
+			{
+				_app_notify_reconcile (app);
+				_r_obj_dereference (app);
+			}
+
+			return TRUE;
+		}
+
 		case WM_APP_PRODUCT_SCAN:
 		{
 			_app_product_scanresult (hwnd, (PVOID)lparam);

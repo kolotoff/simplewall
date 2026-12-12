@@ -1,5 +1,6 @@
 // Standalone identity checks. No application initialization or firewall engine.
 
+#define INITGUID
 #include "global.h"
 #include <stdio.h>
 
@@ -28,6 +29,7 @@ static ULONG checks;
 	} while (0)
 
 #include "product-policy.h"
+#include "product-filters.h"
 
 static BOOLEAN contains (
 	_In_ PR_LIST paths,
@@ -240,6 +242,7 @@ int wmain (int argc, wchar_t **argv)
 
 	fixture = _r_obj_concatstrings (2, argv[1], L"\\fixture1.tmp" DOWNLOAD);
 	check_policy (fixture);
+	check_filters (fixture);
 	paths = _app_product_discover (PRODUCT_ALL);
 	check_installed (paths, argv[2]);
 	check_discovery (paths, fixture);

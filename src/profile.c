@@ -1217,6 +1217,9 @@ BOOLEAN _app_manual_decide (
 		applied = _app_istimerset (ptr_app);
 	}
 
+	if (applied && enabled && ptr_app->notification)
+		PostMessageW (hwnd, WM_APP_PERMIT_CHECK, ptr_app->app_hash, 0);
+
 	_app_listview_updateitemby_param (hwnd, ptr_app->app_hash, TRUE);
 	return applied;
 }
@@ -1277,7 +1280,7 @@ BOOLEAN _app_setcheckeditems (
 	if (is_success && is_app && is_enabled)
 	{
 		for (ULONG_PTR i = 0; i < _r_obj_getlistsize (items); i++)
-			_app_notify_freeobject (NULL, (PITEM_APP)_r_obj_getlistitem (items, i));
+			_app_notify_reconcile ((PITEM_APP)_r_obj_getlistitem (items, i));
 	}
 
 	return is_success;
@@ -2696,7 +2699,8 @@ BOOLEAN _app_autorules_match (
 BOOLEAN _app_product_setmask (
 	_In_ HWND hwnd,
 	_In_ ULONG mask,
-	_In_ ULONG app_hash
+	_In_ ULONG app_hash,
+	_Out_ PBOOLEAN is_applied
 )
 {
 	NTSTATUS status, backup_status;
@@ -2704,6 +2708,8 @@ BOOLEAN _app_product_setmask (
 	ULONG previous = _app_product_getmask ();
 	BOOLEAN applied = TRUE, temporary;
 	ULONG group;
+
+	*is_applied = FALSE;
 
 	if (mask & ~PRODUCT_ALL)
 		return FALSE;
@@ -2748,7 +2754,8 @@ BOOLEAN _app_product_setmask (
 	}
 
 	_app_product_schedule (hwnd);
-	return applied;
+	*is_applied = applied;
+	return TRUE;
 }
 
 typedef struct _AUTORULE_DECISION
@@ -2784,11 +2791,20 @@ BOOLEAN _app_autorules_applydecision (
 
 	if (decision->group)
 	{
-		is_applied = _app_product_grant (hwnd, ptr_app, decision->group, decision->temporary);
-		goto CleanupExit;
-	}
+		if (!(decision->group & _app_product_getmask ()))
+			goto CleanupExit;
 
-	if ((_app_product_getmask () && (_app_product_scope (ptr_app->real_path) & _app_product_getmask ())) ||
+		if (!_app_product_denied (ptr_app, decision->group))
+		{
+			is_applied = _app_product_grant (hwnd, ptr_app, decision->group, decision->temporary);
+			goto CleanupExit;
+		}
+
+		// Respect the matching block just like a regular Auto-rule decision.
+		is_allow = FALSE;
+		owner = 0;
+	}
+	else if ((_app_product_getmask () && (_app_product_scope (ptr_app->real_path) & _app_product_getmask ())) ||
 		!_app_autorules_find (ptr_app, decision->signature, &is_allow, &owner))
 		goto CleanupExit;
 
@@ -2806,7 +2822,7 @@ BOOLEAN _app_autorules_applydecision (
 	if (is_applied)
 	{
 		ptr_app->permit_sequence = is_allow ? _InterlockedCompareExchange64 (&log_event_sequence, 0, 0) : 0;
-		ptr_app->decision_reason = decision->signature ? IDS_AUTO_SIGNER : IDS_AUTO_PATH;
+		ptr_app->decision_reason = decision->group ? IDS_AUTO_DENIED : (decision->signature ? IDS_AUTO_SIGNER : IDS_AUTO_PATH);
 	}
 	else
 	{
@@ -2824,8 +2840,14 @@ BOOLEAN _app_autorules_applydecision (
 
 CleanupExit:
 
-	if (is_applied && decision->event && ptr_app->is_enabled && !_app_auto_covered (ptr_app, decision->event))
-		is_applied = FALSE;
+	if (is_applied && ptr_app->is_enabled)
+	{
+		if (decision->event && !_app_auto_covered (ptr_app, decision->event))
+			is_applied = FALSE;
+
+		if (ptr_app->notification && ptr_app->notification != decision->event)
+			_app_notify_reconcile (ptr_app);
+	}
 
 	_r_obj_dereference (ptr_app);
 	return is_applied;

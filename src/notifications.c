@@ -126,6 +126,25 @@ BOOLEAN _app_notify_addobject (
 	return is_shown;
 }
 
+VOID _app_notify_reconcile (
+	_Inout_ PITEM_APP ptr_app
+)
+{
+	HWND hwnd;
+
+	if (!ptr_app->notification || !_app_auto_covered (ptr_app, ptr_app->notification))
+		return;
+
+	// A product approval dialog can still own the foreground. Its caller
+	// reconciles the triggering alert again after the modal window closes.
+	hwnd = _app_notify_getwindow (NULL);
+
+	if (hwnd && !IsWindowEnabled (hwnd) && _app_notify_getapp_id (hwnd) == ptr_app->app_hash)
+		return;
+
+	_app_notify_freeobject (hwnd, ptr_app);
+}
+
 VOID _app_notify_freeobject (
 	_In_opt_ HWND hwnd,
 	_Inout_ PITEM_APP ptr_app
@@ -1367,8 +1386,7 @@ INT_PTR CALLBACK NotificationProc (
 
 						if (app)
 						{
-							if (app->notification && _app_auto_covered (app, app->notification))
-								_app_notify_freeobject (NULL, app);
+							_app_notify_reconcile (app);
 
 							_r_obj_dereference (app);
 						}

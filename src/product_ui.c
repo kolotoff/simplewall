@@ -108,6 +108,7 @@ static INT_PTR CALLBACK ProductPermissionsProc (
 				case IDOK:
 				{
 					HWND hmain;
+					BOOLEAN applied;
 					ULONG mask = 0;
 
 					context = (PPRODUCT_DIALOG_CONTEXT)GetWindowLongPtr (hwnd, DWLP_USER);
@@ -127,12 +128,15 @@ static INT_PTR CALLBACK ProductPermissionsProc (
 							mask |= product_components[i].bit;
 					}
 
-					if (!_app_product_setmask (hmain, mask, context->app_hash))
+					if (!_app_product_setmask (hmain, mask, context->app_hash, &applied))
 					{
 						context->saved_mask = _app_product_getmask ();
 						_r_show_message (hwnd, MB_OK | MB_ICONERROR, NULL, _r_locale_getstring (IDS_PRODUCT_ERROR));
 						return TRUE;
 					}
+
+					if (!applied)
+						_r_show_message (hwnd, MB_OK | MB_ICONWARNING, NULL, _r_locale_getstring (IDS_PRODUCT_SAVED));
 
 					EndDialog (hwnd, IDOK);
 					return TRUE;

@@ -58,6 +58,7 @@ static VOID check_policy (
 	_In_ PR_STRING path
 )
 {
+	ITEM_AUTORULE folder = {0}, publisher = {0};
 	ITEM_APP app = {0};
 	ITEM_LOG event = {0};
 	char future[] = "<root><product_permissions version=\"2\"><selection groups=\"1\"/></product_permissions></root>";
@@ -70,7 +71,20 @@ static VOID check_policy (
 	check_read (invalid, sizeof (invalid) - 1, 0);
 
 	app.type = DATA_APP_REGULAR;
-	app.original_path = event.path = path;
+	app.real_path = app.original_path = event.path = path;
+	autorules_list = _r_obj_createlist (2, NULL);
+	folder.is_allow = TRUE;
+	folder.path_expanded = _r_obj_createstring (L"*.exe");
+	publisher.publisher = _r_obj_createstring (PRODUCT_SIGNER_CODEX);
+	_r_obj_addlistitem (autorules_list, &folder, NULL);
+	_r_obj_addlistitem (autorules_list, &publisher, NULL);
+	EXPECT (_app_product_denied (&app, PRODUCT_CLI), L"Publisher deny overrides folder allow");
+	EXPECT (!_app_product_denied (&app, PRODUCT_VS), L"Unrelated signer");
+	folder.is_allow = FALSE;
+	EXPECT (_app_product_denied (&app, PRODUCT_VS), L"Folder deny");
+	_r_obj_dereference (publisher.publisher);
+	_r_obj_dereference (folder.path_expanded);
+	_r_obj_clearreference ((PVOID_PTR)&autorules_list);
 	app.app_hash = event.app_hash = 42;
 	event.is_default_block = TRUE;
 	event.direction = FWP_DIRECTION_OUTBOUND;

@@ -43,7 +43,7 @@ try {
     # Compile the real policy and XML routines with a controlled permit lookup.
     $sources = @{
         'product_policy.c' = '_app_product_getmask', '_app_product_loadmask', '_app_recordmanual', '_app_auto_eligible',
-            '_app_auto_covered', '_app_product_filestamp', '_app_product_iscurrent'
+            '_app_auto_covered', '_app_product_filestamp', '_app_product_iscurrent', '_app_product_denied'
         'db.c' = '_app_db_parse_products', '_app_db_save_products'
     }
     $functions = foreach ($source in $sources.Keys) {
@@ -55,6 +55,10 @@ try {
         }
     }
     Set-Content -LiteralPath (Join-Path $out 'product-policy.inc') -Value $functions
+    $wfp = Get-Content -LiteralPath (Join-Path $root 'src/wfp.c') -Raw
+    $builders = [regex]::Matches($wfp, '(?ms)^static ULONG _wfp_(?:createrulefilter|buildappfilters) \(\r?\n.*?^\}(?=\r?$)')
+    if ($builders.Count -ne 2) { throw 'Could not isolate the filter builders.' }
+    Set-Content -LiteralPath (Join-Path $out 'product-filters.inc') -Value $builders.Value
     $exe = Join-Path $out 'product-identity.exe'
     $arguments = @(
         '/nologo', '/W3', '/WX', '/O2', '/MT', '/GL', '/Gy', '/TC', '/std:clatest', '/Zc:preprocessor'

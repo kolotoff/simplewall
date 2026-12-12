@@ -922,6 +922,8 @@ BEGIN
 	IDS_AUTO_PATH "Matched a folder Auto-rule."
 	IDS_AUTO_SIGNER "Matched a publisher Auto-rule."
 	IDS_AUTO_REVOKED "The generated permission was withdrawn."
+	IDS_PRODUCT_SAVED "Selection saved. simplewall could not apply it to this app. The alert stays open. You can change the selection under Edit > Product permissions."
+	IDS_AUTO_DENIED "A matching Auto-rule blocked this app."
 END
 
 //

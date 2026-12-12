@@ -52,9 +52,17 @@ BOOLEAN _app_auto_eligible (
 	_In_ PITEM_APP ptr_app
 )
 {
-	return ptr_app->type == DATA_APP_REGULAR && !ptr_app->manual_override && !ptr_app->is_enabled &&
+	BOOLEAN eligible;
+
+	// Rule membership changes use lock_transaction. Take the same lock only
+	// for this snapshot, never while dispatching work to the UI.
+	_r_queuedlock_acquireshared (&lock_transaction);
+	eligible = ptr_app->type == DATA_APP_REGULAR && !ptr_app->manual_override && !ptr_app->is_enabled &&
 		!ptr_app->is_silent && !ptr_app->is_undeletable && !_app_istimerset (ptr_app) &&
 		!_app_isapphaverule (ptr_app->app_hash, TRUE);
+	_r_queuedlock_releaseshared (&lock_transaction);
+
+	return eligible;
 }
 
 // UI thread. A queued block may be stale, but an enabled checkbox is not
@@ -114,7 +122,7 @@ BOOLEAN _app_product_iscurrent (
 }
 
 // A deny Auto-rule must win over a product permission, including on discovery.
-static BOOLEAN _app_product_denied (
+BOOLEAN _app_product_denied (
 	_In_ PITEM_APP ptr_app,
 	_In_ ULONG group
 )
@@ -396,6 +404,8 @@ VOID _app_product_schedule (
 		if (missing || !_app_product_iscurrent (app) || _app_isapphaverule (app->app_hash, TRUE) ||
 			_app_product_denied (app, app->product_mask))
 			_r_obj_addlistitem (stale, app, NULL);
+		else
+			_app_notify_reconcile (app);
 	}
 
 	if (!_app_product_withdraw (hwnd, stale))
@@ -443,9 +453,8 @@ VOID _app_product_scanresult (
 		{
 			group = _app_product_scope_ex (path, &temporary);
 
-			if (group && _app_product_grant (hwnd, app, group, temporary) &&
-				app->notification && _app_auto_covered (app, app->notification))
-				_app_notify_freeobject (NULL, app);
+			if (group && _app_product_grant (hwnd, app, group, temporary))
+				_app_notify_reconcile (app);
 		}
 
 		_r_obj_dereference (app);
