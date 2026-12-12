@@ -3,6 +3,7 @@
 static volatile LONG product_selection, product_generation;
 static BOOLEAN has_timer, has_rule, has_permit;
 
+#define _app_getappinfo(app, type, output, size) ((*(output) = _r_obj_referencesafe ((app)->hash)) != NULL)
 #define _app_istimerset(app) has_timer
 #define _app_isapphaverule(hash, enabled) has_rule
 #define _wfp_apphaspermit(app, dir, family) (has_permit && (dir) == FWP_DIRECTION_OUTBOUND && (family) == AF_INET)
@@ -80,11 +81,26 @@ static VOID check_policy (
 	_r_obj_addlistitem (autorules_list, &publisher, NULL);
 	EXPECT (_app_product_denied (&app, PRODUCT_CLI), L"Publisher deny overrides folder allow");
 	EXPECT (!_app_product_denied (&app, PRODUCT_VS), L"Unrelated signer");
+	event.direction = FWP_DIRECTION_INBOUND;
+	EXPECT (_app_product_action (&app, PRODUCT_CLI, &event) == FWP_ACTION_BLOCK, L"Inbound publisher block");
+	EXPECT (_app_product_action (&app, PRODUCT_VS, &event) == FWP_ACTION_CONTINUE, L"No inbound permit");
+	event.direction = FWP_DIRECTION_OUTBOUND;
+	EXPECT (_app_product_action (&app, PRODUCT_VS, &event) == FWP_ACTION_PERMIT, L"Outbound product");
 	folder.is_allow = FALSE;
 	EXPECT (_app_product_denied (&app, PRODUCT_VS), L"Folder deny");
 	_r_obj_dereference (publisher.publisher);
 	_r_obj_dereference (folder.path_expanded);
 	_r_obj_clearreference ((PVOID_PTR)&autorules_list);
+	app.product_discovered = TRUE;
+	EXPECT (_app_product_isgenerated (&app), L"Discovery only");
+	app.is_undeletable = TRUE;
+	EXPECT (!_app_product_isgenerated (&app), L"Keep protected row");
+	app.is_undeletable = FALSE;
+	app.hash = path;
+	EXPECT (!_app_product_isgenerated (&app), L"Keep hash");
+	app.hash = NULL;
+	app.product_discovered = FALSE;
+	EXPECT (!_app_product_isgenerated (&app), L"Keep preexisting row");
 	app.app_hash = event.app_hash = 42;
 	event.is_default_block = TRUE;
 	event.direction = FWP_DIRECTION_OUTBOUND;

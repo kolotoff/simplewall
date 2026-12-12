@@ -316,6 +316,16 @@ BOOLEAN _app_product_iscurrent (
 	_In_ PITEM_APP ptr_app
 );
 
+BOOLEAN _app_product_isgenerated (
+	_In_ PITEM_APP app
+);
+
+FWP_ACTION_TYPE _app_product_action (
+	_In_ PITEM_APP ptr_app,
+	_In_ ULONG group,
+	_In_opt_ PITEM_LOG event
+);
+
 BOOLEAN _app_product_denied (
 	_In_ PITEM_APP ptr_app,
 	_In_ ULONG group

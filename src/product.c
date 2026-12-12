@@ -12,6 +12,8 @@
 #define SOURCE_VS 0x10
 #define SOURCE_INSTALLER 0x20
 #define SOURCE_TEMP 0x40
+#define SOURCE_MSVC 0x80
+#define VS_TOOLSETS L"\\VC\\Tools\\MSVC"
 
 #define CODEX_X64 L"x86_64-pc-windows-msvc"
 #define CODEX_ARM64 L"aarch64-pc-windows-msvc"
@@ -71,11 +73,22 @@ static const PRODUCT_FILE product_files[] =
 	{SOURCE_PACKAGE, PRODUCT_CLI, L"\\app\\resources\\codex.exe", NULL},
 	{SOURCE_PACKAGE, PRODUCT_HELPERS, L"\\app\\resources\\cua_node\\bin\\node_repl.exe", NULL},
 	{SOURCE_PACKAGE, PRODUCT_HELPERS, L"\\app\\resources\\codex-code-mode-host.exe", NULL},
+	{SOURCE_PACKAGE, PRODUCT_HELPERS, L"\\app\\resources\\codex-command-runner.exe", NULL},
+	{SOURCE_PACKAGE, PRODUCT_HELPERS, L"\\app\\resources\\codex-windows-sandbox-setup.exe", NULL},
+	{SOURCE_PACKAGE, PRODUCT_HELPERS, L"\\app\\resources\\codex-windows-sandbox-service.exe", NULL},
+	{SOURCE_STANDALONE | SOURCE_DAEMON, PRODUCT_HELPERS, L"\\codex-resources\\codex-command-runner.exe", NULL},
+	{SOURCE_STANDALONE | SOURCE_DAEMON, PRODUCT_HELPERS, L"\\codex-resources\\codex-windows-sandbox-setup.exe", NULL},
+	{SOURCE_STANDALONE | SOURCE_DAEMON, PRODUCT_HELPERS, L"\\codex-resources\\voice\\bin\\codex-voice-host.exe", NULL},
 	{SOURCE_PACKAGE, PRODUCT_HELPERS, L"\\app\\resources\\codex-exec-server.exe", NULL},
 	{SOURCE_STANDALONE | SOURCE_NPM, PRODUCT_CLI, L"\\bin\\codex.exe", NULL},
 	{SOURCE_DAEMON, PRODUCT_DAEMON, L"\\bin\\codex.exe", NULL},
 	{SOURCE_STANDALONE | SOURCE_DAEMON | SOURCE_NPM, PRODUCT_HELPERS, L"\\bin\\codex-code-mode-host.exe", NULL},
 	{SOURCE_STANDALONE | SOURCE_DAEMON | SOURCE_NPM, PRODUCT_HELPERS, L"\\bin\\codex-exec-server.exe", NULL},
+	{SOURCE_MSVC, PRODUCT_VS, L"\\bin\\Hostx64\\x64\\vctip.exe", L"VCTIP.exe"},
+	{SOURCE_MSVC, PRODUCT_VS, L"\\bin\\Hostx64\\x86\\vctip.exe", L"VCTIP.exe"},
+	{SOURCE_MSVC, PRODUCT_VS, L"\\bin\\Hostx86\\x64\\vctip.exe", L"VCTIP.exe"},
+	{SOURCE_MSVC, PRODUCT_VS, L"\\bin\\Hostx86\\x86\\vctip.exe", L"VCTIP.exe"},
+	{SOURCE_MSVC, PRODUCT_VS, L"\\bin\\Hostarm64\\arm64\\vctip.exe", L"VCTIP.exe"},
 	{SOURCE_VS, PRODUCT_VS, L"\\Common7\\IDE\\devenv.exe", L"devenv.exe"},
 	{SOURCE_VS, PRODUCT_VS, L"\\Common7\\IDE\\PerfWatson2.exe", L"PerfWatson2.exe"},
 	{SOURCE_VS, PRODUCT_VS, L"\\Common7\\IDE\\VSNGenRunner.exe", L"VSNgenRunner.exe"},
@@ -187,6 +200,7 @@ static BOOLEAN _app_product_isdirectoryname (
 		return TRUE;
 	}
 
+	// MSVC toolsets use a numeric three-part version.
 	// Standalone and daemon releases are version-target, e.g.
 	// 0.177.1-x86_64-pc-windows-msvc.
 	for (ULONG part = 0; part < 3; part++)
@@ -197,12 +211,42 @@ static BOOLEAN _app_product_isdirectoryname (
 		while (i < length && name[i] >= L'0' && name[i] <= L'9')
 			i++;
 
+		if (source == SOURCE_MSVC && part == 2)
+			return i == length;
+
 		if (i == length || name[i++] != (part == 2 ? L'-' : L'.'))
 			return FALSE;
 	}
 
 	return CompareStringOrdinal (name + i, (INT)(length - i), CODEX_X64, -1, TRUE) == CSTR_EQUAL ||
 		CompareStringOrdinal (name + i, (INT)(length - i), CODEX_ARM64, -1, TRUE) == CSTR_EQUAL;
+}
+
+BOOLEAN _app_product_stalepackage (
+	_In_ PR_STRING path,
+	_In_opt_ PR_LIST candidates
+)
+{
+	PR_STRING current;
+
+	for (ULONG_PTR i = 0; i < RTL_NUMBER_OF (product_files); i++)
+	{
+		if (product_files[i].sources != SOURCE_PACKAGE ||
+			!_app_product_endswith (path->buffer, _r_str_getlength2 (&path->sr), product_files[i].suffix))
+			continue;
+
+		for (ULONG_PTR j = 0; candidates && j < _r_obj_getlistsize (candidates); j++)
+		{
+			current = _r_obj_getlistitem (candidates, j);
+
+			if (_r_str_isequal (&path->sr, &current->sr, TRUE))
+				return FALSE;
+		}
+
+		return TRUE;
+	}
+
+	return FALSE;
 }
 
 BOOLEAN _app_product_iscandidate (
@@ -263,11 +307,25 @@ static const PRODUCT_FILE *_app_product_match (
 
 		end = length - _r_str_getlength (file->suffix);
 
+		if (file->sources == SOURCE_MSVC)
+		{
+			start = end;
+
+			while (start && path->buffer[start - 1] != L'\\')
+				start--;
+
+			if (!start || !_app_product_isdirectoryname (SOURCE_MSVC, path->buffer + start, end - start) ||
+				!_app_product_endswith (path->buffer, start - 1, VS_TOOLSETS))
+				continue;
+
+			end = start - 1 - _r_str_getlength (VS_TOOLSETS);
+		}
+
 		for (ULONG_PTR j = 0; j < RTL_NUMBER_OF (product_locations); j++)
 		{
 			location = &product_locations[j];
 
-			if (!(file->sources & location->source))
+			if (!(file->sources & location->source) && !(file->sources == SOURCE_MSVC && location->source == SOURCE_VS))
 				continue;
 
 			root = _app_product_getroot (location);
@@ -529,6 +587,13 @@ CleanupExit:
 	return component;
 }
 
+static VOID _app_product_enumerate (
+	_Inout_ PR_LIST paths,
+	_In_ ULONG mask,
+	_In_ const PRODUCT_LOCATION *location,
+	_In_ PR_STRING root
+);
+
 static VOID _app_product_collect (
 	_Inout_ PR_LIST paths,
 	_In_ ULONG mask,
@@ -541,6 +606,18 @@ static VOID _app_product_collect (
 
 	for (LPCWSTR const *variant = location->variants; *variant; variant++)
 	{
+		if (location->source == SOURCE_VS && (mask & PRODUCT_VS))
+		{
+			static const PRODUCT_LOCATION toolsets = {SOURCE_MSVC, NULL, NULL, L"\\*", default_variants};
+
+			path = _r_obj_concatstrings (3, directory->buffer, *variant, VS_TOOLSETS);
+
+			if (_app_product_isplainpath (path, TRUE))
+				_app_product_enumerate (paths, mask, &toolsets, path);
+
+			_r_obj_dereference (path);
+		}
+
 		for (ULONG_PTR i = 0; i < RTL_NUMBER_OF (product_files); i++)
 		{
 			file = &product_files[i];

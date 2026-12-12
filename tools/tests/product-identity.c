@@ -97,7 +97,13 @@ static VOID check_layouts (
 	check_scope (profile, RELEASE L"current\\bin\\codex.exe", 0);
 	check_scope (profile, RELEASE L"1.2.3-unknown-pc-windows-msvc\\bin\\codex.exe", 0);
 	check_scope (profile, L"\\Downloads\\bin\\codex.exe", 0);
+	check_scope (profile, RELEASE TARGET L"\\codex-resources\\voice\\bin\\codex-voice-host.exe", PRODUCT_HELPERS);
+	check_scope (profile, DAEMON TARGET L"\\codex-resources\\codex-command-runner.exe", PRODUCT_HELPERS);
+	check_scope (profile, DAEMON TARGET L"\\codex-resources\\other.exe", 0);
 	check_scope (programs, L"\\Microsoft Visual Studio\\18\\Community" IDE, PRODUCT_VS);
+	check_scope (programs, L"\\Microsoft Visual Studio\\18\\Community\\VC\\Tools\\MSVC\\16.4.123\\bin\\Hostx64\\x64\\vctip.exe", PRODUCT_VS);
+	check_scope (programs, L"\\Microsoft Visual Studio\\18\\Community\\VC\\Tools\\MSVC\\other\\bin\\Hostx64\\x64\\vctip.exe", 0);
+	check_scope (programs, L"\\Microsoft Visual Studio\\18\\Community\\bin\\Hostx64\\x64\\vctip.exe", 0);
 	check_scope (programs, L"\\Microsoft Visual Studio\\2022\\Enterprise" IDE, PRODUCT_VS);
 	check_scope (programs, L"\\Microsoft Visual Studio\\18\\Other" IDE, 0);
 	check_scope (programs, L"\\Microsoft Visual Studio\\18\\..\\18\\Community" IDE, 0);
@@ -174,6 +180,17 @@ static VOID check_discovery (
 	ULONG scope, result;
 	BOOLEAN temporary, is_fixture;
 	HANDLE file;
+
+	PR_STRING old = _r_obj_createstring (L"C:\\Old\\app\\resources\\codex.exe");
+	PR_STRING current = _r_obj_createstring (L"C:\\Current\\app\\resources\\codex.exe");
+	subset = _r_obj_createlist (1, NULL);
+	_r_obj_addlistitem (subset, current, NULL);
+	EXPECT (_app_product_stalepackage (old, subset), L"Old installation still on disk");
+	EXPECT (!_app_product_stalepackage (current, subset), L"Current package");
+	EXPECT (!_app_product_stalepackage (fixture, subset), L"Independent updater");
+	_r_obj_dereference (subset);
+	_r_obj_dereference (current);
+	_r_obj_dereference (old);
 
 	EXPECT (contains (paths, fixture), L"Unsigned temporary updater fixture");
 	subset = _app_product_discover (0);

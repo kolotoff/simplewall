@@ -43,13 +43,14 @@ try {
     # Compile the real policy and XML routines with a controlled permit lookup.
     $sources = @{
         'product_policy.c' = '_app_product_getmask', '_app_product_loadmask', '_app_recordmanual', '_app_auto_eligible',
-            '_app_auto_covered', '_app_product_filestamp', '_app_product_iscurrent', '_app_product_denied'
+            '_app_auto_covered', '_app_product_filestamp', '_app_product_iscurrent', '_app_product_denied',
+            '_app_product_action', '_app_product_isgenerated'
         'db.c' = '_app_db_parse_products', '_app_db_save_products'
     }
     $functions = foreach ($source in $sources.Keys) {
         $contents = Get-Content -LiteralPath (Join-Path $root "src/$source") -Raw
         foreach ($name in $sources[$source]) {
-            $matchesFound = [regex]::Matches($contents, "(?ms)^(?:static )?(?:BOOLEAN|ULONG|VOID) $name \([^\r\n]*\r?\n.*?^\}(?=\r?$)")
+            $matchesFound = [regex]::Matches($contents, "(?ms)^(?:static )?(?:BOOLEAN|ULONG|VOID|FWP_ACTION_TYPE) $name \([^\r\n]*\r?\n.*?^\}(?=\r?$)")
             if ($matchesFound.Count -ne 1) { throw "Cannot isolate $name from $source." }
             $matchesFound.Value
         }

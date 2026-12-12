@@ -1145,8 +1145,7 @@ VOID _app_db_save_app (
 			continue;
 
 		// Never serialize generated permits as ordinary, permanent path permissions.
-		if (ptr_app->product_mask && !ptr_app->is_silent && _r_obj_isstringempty (ptr_app->comment) &&
-			!_app_isapphaverule (ptr_app->app_hash, TRUE))
+		if (ptr_app->product_mask && _app_product_isgenerated (ptr_app))
 			continue;
 
 		// do not save unused apps/uwp apps...

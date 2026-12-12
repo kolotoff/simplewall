@@ -2791,10 +2791,17 @@ BOOLEAN _app_autorules_applydecision (
 
 	if (decision->group)
 	{
+		FWP_ACTION_TYPE action;
+
 		if (!(decision->group & _app_product_getmask ()))
 			goto CleanupExit;
 
-		if (!_app_product_denied (ptr_app, decision->group))
+		action = _app_product_action (ptr_app, decision->group, decision->event);
+
+		if (action == FWP_ACTION_CONTINUE)
+			goto CleanupExit;
+
+		if (action == FWP_ACTION_PERMIT)
 		{
 			is_applied = _app_product_grant (hwnd, ptr_app, decision->group, decision->temporary);
 			goto CleanupExit;
@@ -2897,9 +2904,6 @@ BOOLEAN _app_autorules_applytoapp (
 	// folder rule also matches. Never widen a product grant to inbound.
 	if (mask && _app_product_iscandidate (ptr_app->real_path) && (_app_product_scope (ptr_app->real_path) & mask))
 	{
-		if (ptr_log && ptr_log->direction != FWP_DIRECTION_OUTBOUND)
-			return FALSE;
-
 		decision.group = _app_product_identify (ptr_app->real_path, &decision.temporary);
 
 		if (!(decision.group & mask))

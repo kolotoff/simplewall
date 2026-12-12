@@ -20,6 +20,7 @@ typedef struct _PRODUCT_SCAN
 {
 	LONG generation;
 	PR_LIST paths;
+	PR_LIST candidates;
 } PRODUCT_SCAN, *PPRODUCT_SCAN;
 
 ULONG _app_product_getmask ()
@@ -155,6 +156,21 @@ BOOLEAN _app_product_denied (
 	return denied;
 }
 
+FWP_ACTION_TYPE _app_product_action (
+	_In_ PITEM_APP ptr_app,
+	_In_ ULONG group,
+	_In_opt_ PITEM_LOG event
+)
+{
+	if (_app_product_denied (ptr_app, group))
+		return FWP_ACTION_BLOCK;
+
+	if (event && event->direction != FWP_DIRECTION_OUTBOUND)
+		return FWP_ACTION_CONTINUE;
+
+	return FWP_ACTION_PERMIT;
+}
+
 BOOLEAN _app_product_grant (
 	_In_ HWND hwnd,
 	_Inout_ PITEM_APP ptr_app,
@@ -238,6 +254,27 @@ static PR_LIST _app_product_owned (
 	return apps;
 }
 
+// A row created solely for discovery can be omitted from disk and removed
+// on withdrawal, unless the user has since attached independent metadata.
+BOOLEAN _app_product_isgenerated (
+	_In_ PITEM_APP app
+)
+{
+	PR_STRING hash;
+
+	if (!app->product_discovered || app->manual_override || app->is_silent || app->is_undeletable ||
+		app->profile || app->timer || !_r_obj_isstringempty (app->comment) || _app_isapphaverule (app->app_hash, TRUE))
+		return FALSE;
+
+	if (_app_getappinfo (app, INFO_HASH, &hash, sizeof (hash)))
+	{
+		_r_obj_dereference (hash);
+		return FALSE;
+	}
+
+	return TRUE;
+}
+
 // UI thread. Never use generic deletion, which also removes custom rule membership.
 static BOOLEAN _app_product_withdraw (
 	_In_ HWND hwnd,
@@ -288,8 +325,7 @@ static BOOLEAN _app_product_withdraw (
 	{
 		ptr_app = _r_obj_getlistitem (apps, i);
 
-		if (ptr_app->product_discovered && !ptr_app->notification && !ptr_app->manual_override &&
-			_r_obj_isstringempty (ptr_app->comment) && !_app_isappused (ptr_app))
+		if (!ptr_app->notification && _app_product_isgenerated (ptr_app))
 		{
 			_r_queuedlock_acquireexclusive (&lock_apps);
 			_r_obj_removehashtableitem (apps_table, ptr_app->app_hash);
@@ -369,12 +405,15 @@ static VOID NTAPI _app_product_scan (
 			if (_app_product_identify (path, &temporary) & mask)
 				_r_obj_addlistitem (scan.paths, _r_obj_reference (path), NULL);
 		}
-
-		_r_obj_dereference (candidates);
 	}
+
+	scan.candidates = candidates;
 
 	if (scan.generation == _InterlockedCompareExchange (&product_generation, 0, 0))
 		_r_wnd_sendmessage ((HWND)context, 0, WM_APP_PRODUCT_SCAN, 0, (LPARAM)&scan);
+
+	if (candidates)
+		_r_obj_dereference (candidates);
 
 	_r_obj_dereference (scan.paths);
 	_InterlockedExchange (&scan_pending, 0);
@@ -432,6 +471,25 @@ VOID _app_product_scanresult (
 	if (scan->generation != _InterlockedCompareExchange (&product_generation, 0, 0) ||
 		_wfp_isfiltersapplying () || !_wfp_isfiltersinstalled ())
 		return;
+
+	// Windows may retain files from an unregistered Store version. Compare
+	// with this scan's registered location before granting the new paths.
+	PR_LIST owned = _app_product_owned (PRODUCT_CODEX_MASK, 0);
+	PR_LIST stale = _r_obj_createlist (4, NULL);
+
+	for (ULONG_PTR i = 0; i < _r_obj_getlistsize (owned); i++)
+	{
+		app = _r_obj_getlistitem (owned, i);
+
+		if (_app_product_stalepackage (app->original_path, scan->candidates))
+			_r_obj_addlistitem (stale, app, NULL);
+	}
+
+	if (!_app_product_withdraw (hwnd, stale))
+		_r_log (LOG_LEVEL_ERROR, NULL, TEXT (__FUNCTION__), NULL, STATUS_UNSUCCESSFUL);
+
+	_r_obj_dereference (stale);
+	_r_obj_dereference (owned);
 
 	for (ULONG_PTR i = 0; i < _r_obj_getlistsize (scan->paths); i++)
 	{

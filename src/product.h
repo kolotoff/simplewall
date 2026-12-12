@@ -17,6 +17,11 @@
 #define PRODUCT_VS_MASK (PRODUCT_VS | PRODUCT_VS_UPDATER)
 #define PRODUCT_ALL (PRODUCT_CODEX_MASK | PRODUCT_VS_MASK)
 
+BOOLEAN _app_product_stalepackage (
+	_In_ PR_STRING path,
+	_In_opt_ PR_LIST candidates
+);
+
 // Neither the candidate check nor the scope check authenticates an executable.
 BOOLEAN _app_product_iscandidate (
 	_In_ PR_STRING path
