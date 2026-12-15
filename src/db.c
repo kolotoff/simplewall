@@ -866,7 +866,16 @@ static VOID _app_db_parse_products (
 	if (_r_xml_findchildbytagname (&db_info->xml_library, L"product_permissions") &&
 		_r_xml_getattribute_long (&db_info->xml_library, L"version") == 1 &&
 		_r_xml_enumchilditemsbytagname (&db_info->xml_library, L"selection"))
+	{
 		mask = (ULONG)_r_xml_getattribute_long (&db_info->xml_library, L"groups");
+
+		// Old or malformed group values must never opt into package trust.
+		if (mask & ~PRODUCT_ALL)
+			mask = 0;
+		else if ((mask & PRODUCT_STORE_GROUPS) == PRODUCT_STORE_GROUPS &&
+			_r_xml_getattribute_boolean (&db_info->xml_library, L"store_family"))
+			mask |= PRODUCT_STORE_FAMILY;
+	}
 
 	_app_product_loadmask (mask);
 }
@@ -884,7 +893,11 @@ static VOID _app_db_save_products (
 	_r_xml_writestartelement (&db_info->xml_library, L"product_permissions");
 	_r_xml_setattribute_long (&db_info->xml_library, L"version", 1);
 	_r_xml_writestartelement (&db_info->xml_library, L"selection");
-	_r_xml_setattribute_long (&db_info->xml_library, L"groups", mask);
+	_r_xml_setattribute_long (&db_info->xml_library, L"groups", mask & PRODUCT_ALL);
+
+	if (mask & PRODUCT_STORE_FAMILY)
+		_r_xml_setattribute_boolean (&db_info->xml_library, L"store_family", TRUE);
+
 	_r_xml_writeendelement (&db_info->xml_library);
 	_r_xml_writeendelement (&db_info->xml_library);
 }

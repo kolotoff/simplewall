@@ -8,6 +8,10 @@
 // while the caller is changing a generated entry to a manual decision.
 static HANDLE product_engine = NULL;
 static PR_LIST product_apps = NULL;
+// This session owns the entire family policy, including its exclusions.
+// Retiring a versioned executable must not retire the next version's grant.
+static HANDLE family_engine = NULL;
+static volatile LONG family_active = FALSE;
 
 // there is russian documentation on how WFP works:
 // https://www.cyberforum.ru/drivers-programming/thread1298567.html
@@ -219,10 +223,59 @@ static BOOLEAN _wfp_openproductengine ()
 	return TRUE;
 }
 
+BOOLEAN _wfp_isfamilyactive ()
+{
+	return !!_InterlockedCompareExchange (&family_active, 0, 0);
+}
+
+BOOLEAN _wfp_clearfamilyfilters_locked ()
+{
+	ULONG status;
+
+	if (!family_engine)
+		return TRUE;
+
+	status = FwpmEngineClose0 (family_engine);
+
+	if (status != ERROR_SUCCESS)
+	{
+		_r_log (LOG_LEVEL_ERROR, NULL, L"FwpmEngineClose0", PRODUCT_CODEX_FAMILY, status);
+		return FALSE;
+	}
+
+	family_engine = NULL;
+
+	// Re-evaluate after a manual or rule edit without waiting for the
+	// periodic scan. A failed installation never queues its own retry.
+	if (_InterlockedExchange (&family_active, FALSE))
+	{
+		HWND hwnd = _r_app_gethwnd ();
+
+		if (hwnd)
+			PostMessageW (hwnd, WM_TIMER, TIMER_PRODUCT_SCAN, 0);
+	}
+
+	return TRUE;
+}
+
+BOOLEAN _wfp_clearfamilyfilters ()
+{
+	BOOLEAN success;
+
+	_r_queuedlock_acquireexclusive (&lock_transaction);
+	success = _wfp_clearfamilyfilters_locked ();
+	_r_queuedlock_releaseexclusive (&lock_transaction);
+
+	return success;
+}
+
 static BOOLEAN _wfp_closeproductengine ()
 {
 	PITEM_APP app;
 	ULONG status;
+
+	if (!_wfp_clearfamilyfilters_locked ())
+		return FALSE;
 
 	if (!product_engine)
 		return TRUE;
@@ -688,7 +741,7 @@ ULONG _wfp_createfilter (
 	// set filter flags
 	if ((flags & FWPM_FILTER_FLAG_BOOTTIME) == 0)
 	{
-		if (!config.is_filterstemporary && engine_handle != product_engine)
+		if (!config.is_filterstemporary && engine_handle != product_engine && engine_handle != family_engine)
 			filter.flags |= FWPM_FILTER_FLAG_PERSISTENT;
 
 		// filter is indexed to help enable faster lookup during classification (win8+)
@@ -890,6 +943,197 @@ static BOOLEAN _wfp_hasfamilyfield (
 	return found;
 }
 
+// A manual app block normally removes a permit and relies on default deny.
+// Give it a higher-weight, family-scoped exception to the new permit. User
+// rules still run first, including endpoint-specific allows and blocks.
+static BOOLEAN _wfp_addfamilypair (
+	_In_ FWP_BYTE_BLOB *descriptor,
+	_In_opt_ FWP_BYTE_BLOB *excluded,
+	_Inout_ PR_ARRAY guids
+)
+{
+	LPCGUID layers[] = {&FWPM_LAYER_ALE_AUTH_CONNECT_V4, &FWPM_LAYER_ALE_AUTH_CONNECT_V6};
+	FWPM_FILTER_CONDITION0 conditions[2] = {0};
+	ULONG count = 0;
+
+	if (excluded)
+	{
+		conditions[count].fieldKey = FWPM_CONDITION_ALE_APP_ID;
+		conditions[count].matchType = FWP_MATCH_EQUAL;
+		conditions[count].conditionValue.type = FWP_BYTE_BLOB_TYPE;
+		conditions[count++].conditionValue.byteBlob = excluded;
+	}
+
+	conditions[count].fieldKey = FWPM_CONDITION_ALE_PACKAGE_FAMILY_NAME;
+	conditions[count].matchType = FWP_MATCH_EQUAL;
+	conditions[count].conditionValue.type = FWP_SECURITY_DESCRIPTOR_TYPE;
+	conditions[count++].conditionValue.sd = descriptor;
+
+	for (ULONG i = 0; i < RTL_NUMBER_OF (layers); i++)
+	{
+		if (_wfp_createfilter (family_engine, DATA_APP_UWP, PRODUCT_CODEX_FAMILY, conditions, count,
+			layers[i], NULL, excluded ? FWW_RULE_SYSTEM : FWW_APP,
+			excluded ? FWP_ACTION_BLOCK : FWP_ACTION_PERMIT, 0, guids) != ERROR_SUCCESS)
+			return FALSE;
+	}
+
+	return TRUE;
+}
+
+static BOOLEAN _wfp_buildfamilyfilters (
+	_In_ PR_LIST exclusions,
+	_Inout_ PR_ARRAY guids
+)
+{
+	FWP_BYTE_BLOB descriptor = {0};
+	BOOLEAN success = FALSE;
+
+	if (!ConvertStringSecurityDescriptorToSecurityDescriptorW (PRODUCT_CODEX_DESCRIPTOR,
+		SDDL_REVISION_1, (PSECURITY_DESCRIPTOR *)&descriptor.data, (PULONG)&descriptor.size))
+		return FALSE;
+
+	for (ULONG_PTR i = 0; i < _r_obj_getlistsize (exclusions); i++)
+	{
+		if (!_wfp_addfamilypair (&descriptor, _r_obj_getlistitem (exclusions, i), guids))
+			goto CleanupExit;
+	}
+
+	success = _wfp_addfamilypair (&descriptor, NULL, guids);
+
+CleanupExit:
+
+	LocalFree (descriptor.data);
+	return success;
+}
+
+// Keep policy checks and path resolution outside the BFE transaction. An
+// unresolved exclusion must never become an unqualified family permission.
+static BOOLEAN _wfp_familyexclusions (
+	_Inout_ PR_LIST exclusions
+)
+{
+	PITEM_APP app;
+	FWP_BYTE_BLOB *id;
+	ULONG_PTR key = 0;
+	BOOLEAN success = TRUE;
+	PR_LIST apps;
+
+	if (!_app_product_familyallowed ())
+		return FALSE;
+
+	apps = _r_obj_createlist (16, &_r_obj_dereference);
+	_r_queuedlock_acquireshared (&lock_apps);
+
+	while (_r_obj_enumhashtablepointer (apps_table, (PVOID_PTR)&app, NULL, &key))
+		_r_obj_addlistitem (apps, _r_obj_reference (app), NULL);
+
+	_r_queuedlock_releaseshared (&lock_apps);
+
+	for (ULONG_PTR i = 0; i < _r_obj_getlistsize (apps); i++)
+	{
+		app = _r_obj_getlistitem (apps, i);
+
+		// Expiry removes the timed allow asynchronously. Keep the family
+		// session closed until the resulting block can be included.
+		if (app->timer || _app_istimerset (app))
+		{
+			success = FALSE;
+			break;
+		}
+
+		if (!_app_product_familyexcluded (app))
+			continue;
+
+		if (app->type != DATA_APP_REGULAR || _r_obj_isstringempty (app->original_path) ||
+			!NT_SUCCESS (_FwpmGetAppIdFromFileName1 ((PVOID_PTR)&id, app->original_path, app->type, TRUE)))
+		{
+			success = FALSE;
+			break;
+		}
+
+		_r_obj_addlistitem (exclusions, id, NULL);
+	}
+
+	_r_obj_dereference (apps);
+	return success;
+}
+
+// The UI calls this after full application or a selection change. Store
+// registration changes do not replace an already installed family policy.
+VOID _wfp_syncfamilyfilters ()
+{
+	FWPM_SESSION0 session = {0};
+	PR_LIST exclusions;
+	PR_ARRAY guids;
+	FWP_BYTE_BLOB *id;
+	ULONG status;
+
+	if (!(_app_product_getmask () & PRODUCT_STORE_FAMILY))
+		return;
+
+	_r_queuedlock_acquireexclusive (&lock_transaction);
+
+	if (family_engine || _InterlockedCompareExchange (&wfp_pending, 0, 0) || !_wfp_isfiltersinstalled ())
+		goto CleanupExit;
+
+	if (!_wfp_hasfamilyfield (_wfp_getenginehandle (), &FWPM_LAYER_ALE_AUTH_CONNECT_V4) ||
+		!_wfp_hasfamilyfield (_wfp_getenginehandle (), &FWPM_LAYER_ALE_AUTH_CONNECT_V6))
+		goto CleanupExit;
+
+	exclusions = _r_obj_createlist (4, NULL);
+	guids = _r_obj_createarray (sizeof (GUID), 4, NULL);
+
+	if (!_wfp_familyexclusions (exclusions))
+		goto FreeLists;
+
+	session.displayData.name = _r_app_getname ();
+	session.flags = FWPM_SESSION_FLAG_DYNAMIC;
+	session.txnWaitTimeoutInMSec = TRANSACTION_TIMEOUT;
+	status = FwpmEngineOpen0 (NULL, RPC_C_AUTHN_DEFAULT, NULL, &session, &family_engine);
+
+	if (status != ERROR_SUCCESS)
+	{
+		family_engine = NULL;
+		_r_log (LOG_LEVEL_ERROR, NULL, L"FwpmEngineOpen0", PRODUCT_CODEX_FAMILY, status);
+		goto FreeLists;
+	}
+
+	if (!_wfp_transact_start (family_engine, DBG_ARG))
+		goto CloseSession;
+
+	if (!_wfp_buildfamilyfilters (exclusions, guids))
+	{
+		FwpmTransactionAbort0 (family_engine);
+		goto CloseSession;
+	}
+
+	if (!_wfp_transact_commit (family_engine, DBG_ARG))
+		goto CloseSession;
+
+	_InterlockedExchange (&family_active, TRUE);
+	_wfp_securefilterarray (family_engine, guids, TRUE, DBG_ARG);
+	goto FreeLists;
+
+CloseSession:
+
+	_wfp_clearfamilyfilters_locked ();
+
+FreeLists:
+
+	for (ULONG_PTR i = 0; i < _r_obj_getlistsize (exclusions); i++)
+	{
+		id = _r_obj_getlistitem (exclusions, i);
+		ByteBlobFree ((PVOID_PTR)&id);
+	}
+
+	_r_obj_dereference (guids);
+	_r_obj_dereference (exclusions);
+
+CleanupExit:
+
+	_r_queuedlock_releaseexclusive (&lock_transaction);
+}
+
 static ULONG _wfp_createrulefilter (
 	_In_ HANDLE engine_handle,
 	_In_ ENUM_TYPE_DATA filter_type,
@@ -974,7 +1218,7 @@ static ULONG _wfp_createrulefilter (
 				_wfp_hasfamilyfield (engine_handle, &FWPM_LAYER_ALE_AUTH_CONNECT_V6))
 			{
 				if (!ConvertStringSecurityDescriptorToSecurityDescriptorW (
-					L"O:SYG:SYD:(XA;;CC;;;WD;(WIN://SYSAPPID Contains \"OpenAI.Codex_2p2nqsd0c76g0\"))",
+					PRODUCT_CODEX_DESCRIPTOR,
 					SDDL_REVISION_1, (PSECURITY_DESCRIPTOR *)&family.data, &family.size))
 				{
 					result = GetLastError ();
@@ -1034,7 +1278,7 @@ static ULONG _wfp_createrulefilter (
 		}
 		else
 		{
-			status = _FwpmGetAppIdFromFileName1 ((PVOID_PTR)&byte_blob, ptr_app->original_path, ptr_app->type);
+			status = _FwpmGetAppIdFromFileName1 ((PVOID_PTR)&byte_blob, ptr_app->original_path, ptr_app->type, FALSE);
 
 			if (NT_SUCCESS (status))
 			{
@@ -1820,6 +2064,11 @@ static BOOLEAN _wfp_replacefilters (
 	LONG64 commit_sequence;
 	ULONG status;
 
+	// A full provider dump must never try to delete another session's
+	// filters. Rule changes also invalidate the per-app exclusion list.
+	if ((is_full || rule_count) && !_wfp_clearfamilyfilters_locked ())
+		return FALSE;
+
 	if (is_full)
 	{
 		status = _wfp_dumpfilters (engine_handle, &GUID_WfpProvider, &old_guids);
@@ -2386,6 +2635,9 @@ BOOLEAN _wfp_removeappfilters (
 	FWPM_PROVIDER0 *provider;
 	ULONG status;
 
+	if (!_wfp_clearfamilyfilters_locked ())
+		return FALSE;
+
 	if (_r_obj_isempty2 (app->guids) && _r_obj_isempty (rules))
 		return TRUE;
 
@@ -2847,7 +3099,8 @@ _Success_ (NT_SUCCESS (return))
 NTSTATUS _FwpmGetAppIdFromFileName1 (
 	_Out_ PVOID_PTR byte_blob,
 	_In_ PR_STRING path,
-	_In_ ENUM_TYPE_DATA type
+	_In_ ENUM_TYPE_DATA type,
+	_In_ BOOLEAN is_family_exclusion
 )
 {
 	R_STRINGREF path_skip_root;
@@ -2872,7 +3125,10 @@ NTSTATUS _FwpmGetAppIdFromFileName1 (
 			if (!NT_SUCCESS (status))
 			{
 				// file is inaccessible or not found, maybe low-level driver preventing file access? try another way!
-				if (status == STATUS_OBJECT_NAME_NOT_FOUND || status == STATUS_FILE_IS_A_DIRECTORY || status == STATUS_ACCESS_DENIED)
+				// A user rule can still name an older, removed Store directory.
+				// Only the extra block may synthesize that missing path.
+				if (status == STATUS_OBJECT_NAME_NOT_FOUND || status == STATUS_FILE_IS_A_DIRECTORY || status == STATUS_ACCESS_DENIED ||
+					(is_family_exclusion && status == STATUS_OBJECT_PATH_NOT_FOUND))
 				{
 					if (!_app_isappvalidpath (path))
 					{

@@ -21,9 +21,23 @@ static const struct
 	{IDC_PRODUCT_CLI, IDS_PRODUCT_CLI, PRODUCT_CLI},
 	{IDC_PRODUCT_DAEMON, IDS_PRODUCT_DAEMON, PRODUCT_DAEMON},
 	{IDC_PRODUCT_HELPERS, IDS_PRODUCT_HELPERS, PRODUCT_HELPERS},
+	{IDC_PRODUCT_STORE_FAMILY, IDS_PRODUCT_STORE_FAMILY, PRODUCT_STORE_FAMILY},
 	{IDC_PRODUCT_VS, IDS_PRODUCT_VS, PRODUCT_VS},
 	{IDC_PRODUCT_VS_UPDATER, IDS_PRODUCT_VS_UPDATER, PRODUCT_VS_UPDATER}
 };
+
+static VOID _app_product_updatefamily (
+	_In_ HWND hwnd
+)
+{
+	BOOLEAN enabled = _r_button_ischecked (hwnd, IDC_PRODUCT_DESKTOP) &&
+		_r_button_ischecked (hwnd, IDC_PRODUCT_CLI) && _r_button_ischecked (hwnd, IDC_PRODUCT_HELPERS);
+
+	if (!enabled)
+		_r_button_setcheck (hwnd, IDC_PRODUCT_STORE_FAMILY, FALSE);
+
+	_r_ctrl_enable (hwnd, IDC_PRODUCT_STORE_FAMILY, enabled);
+}
 
 VOID _app_product_addmenu (
 	_In_ HMENU hmenu,
@@ -70,7 +84,8 @@ static INT_PTR CALLBACK ProductPermissionsProc (
 			preselected = _r_locale_getstring (IDS_PRODUCT_PRESELECTED);
 
 			_r_ctrl_setstring (hwnd, 0, _r_locale_getstring (IDS_PRODUCT_PERMISSIONS));
-			_r_ctrl_setstring (hwnd, IDC_PRODUCT_SCOPE, _r_locale_getstring (IDS_PRODUCT_SCOPE));
+			_r_ctrl_setstring (hwnd, IDC_PRODUCT_SCOPE, _r_locale_getstring (
+				(context->saved_mask & PRODUCT_STORE_FAMILY) && !_wfp_isfamilyactive () ? IDS_PRODUCT_STORE_INACTIVE : IDS_PRODUCT_SCOPE));
 			_r_ctrl_setstring (hwnd, IDC_PRODUCT_REVOKE, _r_locale_getstring (IDS_PRODUCT_REVOKE));
 			_r_ctrl_setstring (hwnd, IDOK, _r_locale_getstring (IDS_SAVE));
 			_r_ctrl_setstring (hwnd, IDCANCEL, _r_locale_getstring (IDS_CLOSE));
@@ -95,6 +110,7 @@ static INT_PTR CALLBACK ProductPermissionsProc (
 				_r_button_setcheck (hwnd, product_components[i].ctrl_id, (mask & product_components[i].bit) != 0);
 			}
 
+			_app_product_updatefamily (hwnd);
 			_r_wnd_center (hwnd, GetParent (hwnd));
 			_r_theme_initialize (hwnd);
 
@@ -105,6 +121,14 @@ static INT_PTR CALLBACK ProductPermissionsProc (
 		{
 			switch (LOWORD (wparam))
 			{
+				case IDC_PRODUCT_DESKTOP:
+				case IDC_PRODUCT_CLI:
+				case IDC_PRODUCT_HELPERS:
+				{
+					_app_product_updatefamily (hwnd);
+					return TRUE;
+				}
+
 				case IDOK:
 				{
 					HWND hmain;

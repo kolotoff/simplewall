@@ -36,8 +36,73 @@ VOID _app_product_loadmask (
 	_In_ ULONG mask
 )
 {
-	_InterlockedExchange (&product_selection, (mask & ~PRODUCT_ALL) ? 0 : (LONG)mask);
+	if ((mask & ~(PRODUCT_ALL | PRODUCT_STORE_FAMILY)) ||
+		((mask & PRODUCT_STORE_FAMILY) && (mask & PRODUCT_STORE_GROUPS) != PRODUCT_STORE_GROUPS))
+		mask = 0;
+
+	_InterlockedExchange (&product_selection, (LONG)mask);
 	_InterlockedIncrement (&product_generation);
+}
+
+// A publisher or folder deny is evaluated in user mode, after the first
+// packet. It cannot safely be ruled out for unknown future package files.
+BOOLEAN _app_product_familyallowed ()
+{
+	PITEM_AUTORULE rule;
+	PITEM_RULE custom;
+	BOOLEAN allowed = TRUE;
+
+	if ((_app_product_getmask () & PRODUCT_STORE_SELECTION) != PRODUCT_STORE_SELECTION)
+		return FALSE;
+
+	_r_queuedlock_acquireshared (&lock_autorules);
+
+	for (ULONG_PTR i = 0; i < _r_obj_getlistsize (autorules_list); i++)
+	{
+		rule = _r_obj_getlistitem (autorules_list, i);
+
+		if (rule && !rule->is_allow)
+		{
+			allowed = FALSE;
+			break;
+		}
+	}
+
+	_r_queuedlock_releaseshared (&lock_autorules);
+
+	if (!allowed)
+		return FALSE;
+
+	// Never rely on a higher-weight user block that failed to install.
+	_r_queuedlock_acquireshared (&lock_rules);
+
+	for (ULONG_PTR i = 0; i < _r_obj_getlistsize (rules_list); i++)
+	{
+		custom = _r_obj_getlistitem (rules_list, i);
+
+		if (custom && custom->type == DATA_RULE_USER && custom->is_enabled && custom->action == FWP_ACTION_BLOCK &&
+			(custom->is_haveerrors || _r_obj_isempty (custom->guids)))
+		{
+			allowed = FALSE;
+			break;
+		}
+	}
+
+	_r_queuedlock_releaseshared (&lock_rules);
+	return allowed;
+}
+
+BOOLEAN _app_product_familyexcluded (
+	_In_ PITEM_APP app
+)
+{
+	if (!app->is_enabled && (app->manual_override || app->auto_block_owner))
+		return TRUE;
+
+	// A user rule can take ownership while a generated grant is still
+	// pending withdrawal. Preserve its endpoint restrictions immediately.
+	return app->type == DATA_APP_REGULAR && ((!app->is_enabled && app->is_silent) ||
+		((!app->is_enabled || app->product_mask) && _app_isapphaverule (app->app_hash, TRUE)));
 }
 
 VOID _app_recordmanual (
@@ -541,7 +606,7 @@ VOID _app_product_packagechanged (
 	_In_ HWND hwnd
 )
 {
-	if (product_stopping || !(_app_product_getmask () & (PRODUCT_DESKTOP | PRODUCT_CLI | PRODUCT_HELPERS)))
+	if (product_stopping || !(_app_product_getmask () & PRODUCT_STORE_GROUPS))
 		return;
 
 	_InterlockedIncrement (&package_generation);
@@ -559,6 +624,8 @@ VOID _app_product_schedule (
 
 	if (product_stopping || !_app_product_getmask () || _wfp_isfiltersapplying () || !_wfp_isfiltersinstalled ())
 		return;
+
+	_wfp_syncfamilyfilters ();
 
 	apps = _app_product_owned (PRODUCT_ALL, 0);
 	stale = _r_obj_createlist (4, NULL);

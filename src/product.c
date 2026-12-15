@@ -135,7 +135,7 @@ static VOID CALLBACK _app_product_resolvepackage (
 	if (FAILED (status) && status != RPC_E_CHANGED_MODE)
 		return;
 
-	family = _r_obj_createstring (L"OpenAI.Codex_2p2nqsd0c76g0");
+	family = _r_obj_createstring (PRODUCT_CODEX_FAMILY);
 	_app_uwp_getpackageinfo (family, TRUE, &name, (PR_STRING_PTR)context);
 	_r_obj_dereference (family);
 

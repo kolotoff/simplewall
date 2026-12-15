@@ -292,6 +292,12 @@ VOID _app_product_stop ();
 
 ULONG _app_product_getmask ();
 
+BOOLEAN _app_product_familyallowed ();
+
+BOOLEAN _app_product_familyexcluded (
+	_In_ PITEM_APP app
+);
+
 VOID _app_product_loadmask (
 	_In_ ULONG mask
 );

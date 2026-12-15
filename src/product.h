@@ -17,6 +17,14 @@
 #define PRODUCT_VS_MASK (PRODUCT_VS | PRODUCT_VS_UPDATER)
 #define PRODUCT_ALL (PRODUCT_CODEX_MASK | PRODUCT_VS_MASK)
 
+// Separate consent for the Windows package identity, never implied by
+// selecting all of the individually authenticated executable groups.
+#define PRODUCT_STORE_FAMILY 0x40u
+#define PRODUCT_STORE_GROUPS (PRODUCT_DESKTOP | PRODUCT_CLI | PRODUCT_HELPERS)
+#define PRODUCT_STORE_SELECTION (PRODUCT_STORE_GROUPS | PRODUCT_STORE_FAMILY)
+#define PRODUCT_CODEX_FAMILY L"OpenAI.Codex_2p2nqsd0c76g0"
+#define PRODUCT_CODEX_DESCRIPTOR L"O:SYG:SYD:(XA;;CC;;;WD;(WIN://SYSAPPID Contains \"" PRODUCT_CODEX_FAMILY L"\"))"
+
 BOOLEAN _app_product_previouspackage (
 	_In_ PR_STRING path,
 	_In_ PR_STRING current

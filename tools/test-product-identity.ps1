@@ -42,7 +42,8 @@ try {
     Set-Content -LiteralPath (Join-Path $out 'product-signature.inc') -Value $signature.Value
     # Compile the real policy and XML routines with a controlled permit lookup.
     $sources = @{
-        'product_policy.c' = '_app_product_getmask', '_app_product_loadmask', '_app_recordmanual', '_app_auto_eligible_locked', '_app_auto_eligible',
+        'product_policy.c' = '_app_product_getmask', '_app_product_loadmask', '_app_product_familyallowed', '_app_product_familyexcluded',
+            '_app_recordmanual', '_app_auto_eligible_locked', '_app_auto_eligible',
             '_app_auto_covered', '_app_product_filestamp', '_app_product_iscurrent', '_app_product_blockowner',
             '_app_product_action', '_app_product_isgenerated', '_app_product_owned', '_app_product_retiredalert',
             '_app_product_packagescan', '_app_product_packagechanged', '_app_product_shouldretire'
@@ -63,6 +64,12 @@ try {
     $builders = [regex]::Matches($wfp, '(?ms)^static ULONG _wfp_(?:createrulefilter|buildappfilters) \(\r?\n.*?^\}(?=\r?$)')
     if ($builders.Count -ne 2) { throw 'Could not isolate the filter builders.' }
     Set-Content -LiteralPath (Join-Path $out 'product-filters.inc') -Value $builders.Value
+    $family = [regex]::Matches($wfp, '(?ms)^static BOOLEAN _wfp_(?:addfamilypair|buildfamilyfilters) \(\r?\n.*?^\}(?=\r?$)')
+    if ($family.Count -ne 2) { throw 'Could not isolate package filter builders.' }
+    Set-Content -LiteralPath (Join-Path $out 'product-family.inc') -Value $family.Value
+    $session = [regex]::Matches($wfp, '(?ms)^(?:static )?(?:BOOLEAN|VOID) _wfp_(?:clearfamilyfilters_locked|familyexclusions|syncfamilyfilters) \([^\r\n]*\r?\n.*?^\}(?=\r?$)')
+    if ($session.Count -ne 3) { throw 'Could not isolate package filter session.' }
+    Set-Content -LiteralPath (Join-Path $out 'product-session.inc') -Value $session.Value
     $rebinding = [regex]::Matches($wfp, '(?ms)^(?:static )?BOOLEAN _wfp_(?:isproductkey|rebindproductfilters) \([^\r\n]*\r?\n.*?^\}(?=\r?$)')
     if ($rebinding.Count -ne 2) { throw 'Could not isolate product filter ownership.' }
     Set-Content -LiteralPath (Join-Path $out 'product-rebind.inc') -Value $rebinding.Value

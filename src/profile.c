@@ -267,7 +267,8 @@ BOOLEAN _app_setappinfo (
 			BOOLEAN is_success;
 
 			_r_queuedlock_acquireexclusive (&lock_transaction);
-			is_success = _wfp_destroyfilters_array (_wfp_getenginehandle (), ptr_app->guids, DBG_ARG, TRUE);
+			is_success = _wfp_clearfamilyfilters_locked () &&
+				_wfp_destroyfilters_array (_wfp_getenginehandle (), ptr_app->guids, DBG_ARG, TRUE);
 
 			if (is_success)
 			{
@@ -1189,7 +1190,7 @@ BOOLEAN _app_manual_decide (
 		ptr_app->auto_owner = 0;
 	}
 
-	applied = _wfp_updatecheckeditems (_wfp_getenginehandle (), items, TRUE);
+	applied = _wfp_clearfamilyfilters_locked () && _wfp_updatecheckeditems (_wfp_getenginehandle (), items, TRUE);
 
 	if (applied)
 	{
@@ -1252,7 +1253,7 @@ BOOLEAN _app_setcheckeditems (
 		}
 	}
 
-	is_success = _wfp_updatecheckeditems (_wfp_getenginehandle (), items, is_app);
+	is_success = _wfp_clearfamilyfilters_locked () && _wfp_updatecheckeditems (_wfp_getenginehandle (), items, is_app);
 
 	for (ULONG_PTR i = 0; i < _r_obj_getlistsize (items); i++)
 	{
@@ -2049,6 +2050,12 @@ NTSTATUS _app_profile_load (
 
 	is_update = NT_SUCCESS (status) || needs_defaults;
 
+	if (is_update && !_wfp_clearfamilyfilters ())
+	{
+		status = STATUS_UNSUCCESSFUL;
+		is_update = FALSE;
+	}
+
 	if (is_update && (path_custom || !hwnd || !has_profile) && !_wfp_clearproductfilters ())
 	{
 		status = STATUS_UNSUCCESSFUL;
@@ -2325,6 +2332,9 @@ PITEM_AUTORULE _app_autorules_add (
 	NTSTATUS status;
 
 	if (_r_obj_isstringempty (publisher) && _r_obj_isstringempty (path_pattern))
+		return NULL;
+
+	if (!is_allow && !_wfp_clearfamilyfilters ())
 		return NULL;
 
 	// a rule is either a publisher rule or a path rule, never both
@@ -2715,7 +2725,11 @@ BOOLEAN _app_product_setmask (
 
 	*is_applied = FALSE;
 
-	if (mask & ~PRODUCT_ALL)
+	if ((mask & ~(PRODUCT_ALL | PRODUCT_STORE_FAMILY)) ||
+		((mask & PRODUCT_STORE_FAMILY) && (mask & PRODUCT_STORE_GROUPS) != PRODUCT_STORE_GROUPS))
+		return FALSE;
+
+	if ((previous & PRODUCT_STORE_FAMILY) && !(mask & PRODUCT_STORE_FAMILY) && !_wfp_clearfamilyfilters ())
 		return FALSE;
 
 	if ((previous & ~mask) && !_app_product_revoke (hwnd, previous & ~mask, 0))

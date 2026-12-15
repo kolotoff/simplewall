@@ -191,17 +191,24 @@ static VOID check_policy (
 )
 {
 	ITEM_AUTORULE folder = {0}, publisher = {0};
+	ITEM_RULE custom = {0};
 	ITEM_APP app = {0};
 	LONG64 owner;
 	ITEM_LOG event = {0};
 	char future[] = "<root><product_permissions version=\"2\"><selection groups=\"1\"/></product_permissions></root>";
 	char invalid[] = "<root><product_permissions version=\"1\"><selection groups=\"65\"/></product_permissions></root>";
+	char partial[] = "<root><product_permissions version=\"1\"><selection groups=\"3\" store_family=\"true\"/></product_permissions></root>";
+	char implicit[] = "<root><product_permissions version=\"1\"><selection groups=\"127\"/></product_permissions></root>";
 
 	check_roundtrip (0);
 	check_roundtrip (PRODUCT_ALL);
+	check_roundtrip (PRODUCT_STORE_SELECTION);
+	check_roundtrip (PRODUCT_ALL | PRODUCT_STORE_FAMILY);
 	check_roundtrip (PRODUCT_CLI | PRODUCT_VS_UPDATER);
 	check_read (future, sizeof (future) - 1, 0);
 	check_read (invalid, sizeof (invalid) - 1, 0);
+	check_read (partial, sizeof (partial) - 1, PRODUCT_DESKTOP | PRODUCT_CLI);
+	check_read (implicit, sizeof (implicit) - 1, 0);
 
 	app.type = DATA_APP_REGULAR;
 	app.real_path = app.original_path = event.path = path;
@@ -212,7 +219,26 @@ static VOID check_policy (
 	folder.path_expanded = _r_obj_createstring (L"*.exe");
 	publisher.publisher = _r_obj_createstring (PRODUCT_SIGNER_CODEX);
 	_r_obj_addlistitem (autorules_list, &folder, NULL);
+	_app_product_loadmask (PRODUCT_ALL);
+	EXPECT (!_app_product_familyallowed (), L"Old selections do not imply family trust");
+	_app_product_loadmask (PRODUCT_STORE_SELECTION);
+	rules_list = _r_obj_createlist (1, NULL);
+	EXPECT (_app_product_familyallowed (), L"Explicit Store permission with allow rules");
+	custom.type = DATA_RULE_USER;
+	custom.is_enabled = TRUE;
+	custom.action = FWP_ACTION_BLOCK;
+	_r_obj_addlistitem (rules_list, &custom, NULL);
+	EXPECT (!_app_product_familyallowed (), L"Uninstalled user block stops family permission");
+	custom.guids = _r_obj_createarray (sizeof (GUID), 1, NULL);
+	_r_obj_addarrayitem (custom.guids, (PVOID)&FWPM_LAYER_ALE_AUTH_CONNECT_V4, NULL);
+	EXPECT (_app_product_familyallowed (), L"Installed user block can take precedence");
+	custom.is_haveerrors = TRUE;
+	EXPECT (!_app_product_familyallowed (), L"Partial user block stops family permission");
+	_r_obj_dereference (custom.guids);
+	_r_obj_clearreference ((PVOID_PTR)&rules_list);
+	rules_list = _r_obj_createlist (1, NULL);
 	_r_obj_addlistitem (autorules_list, &publisher, NULL);
+	EXPECT (!_app_product_familyallowed (), L"Publisher deny disables package authorization");
 	EXPECT (_app_product_blockowner (&app, PRODUCT_CLI) == 63, L"Publisher deny overrides folder allow");
 	EXPECT (!_app_product_blockowner (&app, PRODUCT_VS), L"Unrelated signer");
 	event.direction = FWP_DIRECTION_INBOUND;
@@ -221,10 +247,13 @@ static VOID check_policy (
 	event.direction = FWP_DIRECTION_OUTBOUND;
 	EXPECT (_app_product_action (&app, PRODUCT_VS, &event, &owner) == FWP_ACTION_PERMIT, L"Outbound product");
 	folder.is_allow = FALSE;
+	publisher.is_allow = TRUE;
+	EXPECT (!_app_product_familyallowed (), L"Path deny disables package authorization");
 	EXPECT (_app_product_blockowner (&app, PRODUCT_VS) == 61, L"Folder deny");
 	_r_obj_dereference (publisher.publisher);
 	_r_obj_dereference (folder.path_expanded);
 	_r_obj_clearreference ((PVOID_PTR)&autorules_list);
+	_r_obj_clearreference ((PVOID_PTR)&rules_list);
 	app.product_discovered = TRUE;
 	EXPECT (_app_product_isgenerated (&app), L"Discovery only");
 	app.is_undeletable = TRUE;
@@ -240,7 +269,18 @@ static VOID check_policy (
 	event.direction = FWP_DIRECTION_OUTBOUND;
 	event.af = AF_INET;
 	EXPECT (_app_auto_eligible (&app), L"Undecided");
+	EXPECT (!_app_product_familyexcluded (&app), L"New package process eligible");
+	app.manual_override = TRUE;
+	EXPECT (_app_product_familyexcluded (&app), L"Manual block must have an exclusion");
+	app.is_enabled = TRUE;
+	EXPECT (!_app_product_familyexcluded (&app), L"Separate manual allow preserved");
+	app.manual_override = FALSE;
+	app.is_enabled = FALSE;
+	app.auto_block_owner = 7;
+	EXPECT (_app_product_familyexcluded (&app), L"Generated block preserved");
+	app.auto_block_owner = 0;
 	has_rule = TRUE;
+	EXPECT (_app_product_familyexcluded (&app), L"Keep app-specific restrictions");
 	EXPECT (!_app_auto_eligible (&app), L"Custom rule");
 	has_timer = TRUE;
 	has_rule = FALSE;

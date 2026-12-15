@@ -44,6 +44,14 @@ BOOLEAN _wfp_isfiltersinstalled ();
 
 BOOLEAN _wfp_clearproductfilters ();
 
+BOOLEAN _wfp_isfamilyactive ();
+
+BOOLEAN _wfp_clearfamilyfilters_locked ();
+
+BOOLEAN _wfp_clearfamilyfilters ();
+
+VOID _wfp_syncfamilyfilters ();
+
 BOOLEAN _wfp_rebindproductfilters ();
 
 BOOLEAN _wfp_apphaspermit_locked (
@@ -174,7 +182,8 @@ _Success_ (NT_SUCCESS (return))
 NTSTATUS _FwpmGetAppIdFromFileName1 (
 	_Out_ PVOID_PTR byte_blob,
 	_In_ PR_STRING path,
-	_In_ ENUM_TYPE_DATA type
+	_In_ ENUM_TYPE_DATA type,
+	_In_ BOOLEAN is_family_exclusion
 );
 
 VOID ByteBlobAlloc (
