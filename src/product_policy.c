@@ -8,6 +8,8 @@
 static volatile LONG product_selection;
 static volatile LONG product_generation;
 static volatile LONG scan_pending;
+static volatile LONG package_pending;
+static volatile LONG package_generation;
 static volatile LONG product_stopping;
 
 VOID _app_product_stop ()
@@ -19,6 +21,8 @@ VOID _app_product_stop ()
 typedef struct _PRODUCT_SCAN
 {
 	LONG generation;
+	LONG registration;
+	BOOLEAN package_only;
 	PR_LIST paths;
 	PR_LIST candidates;
 } PRODUCT_SCAN, *PPRODUCT_SCAN;
@@ -48,7 +52,12 @@ VOID _app_recordmanual (
 	ptr_app->product_discovered = FALSE;
 	ptr_app->auto_owner = 0;
 	ptr_app->decision_reason = 0;
-	ptr_app->permit_sequence = ptr_app->is_enabled ? _InterlockedCompareExchange64 (&log_event_sequence, 0, 0) : 0;
+
+	if (!ptr_app->is_enabled)
+	{
+		ptr_app->permit_sequence = 0;
+		RtlZeroMemory (&ptr_app->permit_time, sizeof (FILETIME));
+	}
 }
 
 BOOLEAN _app_auto_eligible_locked (
@@ -83,12 +92,27 @@ BOOLEAN _app_auto_covered (
 	_In_ PITEM_LOG ptr_log
 )
 {
-	return ptr_log->is_default_block && ptr_log->event_sequence > 0 &&
-		ptr_log->event_sequence <= ptr_app->permit_sequence && ptr_app->is_enabled &&
-		!ptr_app->is_haveerrors && ptr_app->app_hash == ptr_log->app_hash &&
-		ptr_app->original_path && ptr_log->path &&
-		_r_str_isequal (&ptr_app->original_path->sr, &ptr_log->path->sr, TRUE) &&
-		_wfp_apphaspermit (ptr_app, ptr_log->direction, ptr_log->af);
+	BOOLEAN earlier, covered;
+
+	if (!ptr_log->is_default_block || ptr_log->event_sequence <= 0 || ptr_app->app_hash != ptr_log->app_hash ||
+		!ptr_app->original_path || !ptr_log->path || !_r_str_isequal (&ptr_app->original_path->sr, &ptr_log->path->sr, TRUE))
+		return FALSE;
+
+	_r_queuedlock_acquireshared (&lock_transaction);
+
+	// A drop may reach the WFP callback after the permit was committed.
+	// For late delivery require a strict pre-commit timestamp and reject
+	// missing timestamps or a clock that went backwards before receipt.
+	earlier = ptr_log->event_sequence <= ptr_app->permit_sequence ||
+		((ptr_log->event_time.dwHighDateTime || ptr_log->event_time.dwLowDateTime) &&
+			CompareFileTime (&ptr_log->event_time, &ptr_app->permit_time) < 0 &&
+			CompareFileTime (&ptr_log->received_time, &ptr_app->permit_time) >= 0);
+
+	covered = earlier && ptr_app->is_enabled && !ptr_app->is_haveerrors &&
+		_wfp_apphaspermit_locked (ptr_app, ptr_log->direction, ptr_log->af);
+
+	_r_queuedlock_releaseshared (&lock_transaction);
+	return covered;
 }
 
 static BOOLEAN _app_product_filestamp (
@@ -226,7 +250,6 @@ BOOLEAN _app_product_grant (
 		if (applied)
 		{
 			ptr_app->product_restore = group;
-			ptr_app->permit_sequence = _InterlockedCompareExchange64 (&log_event_sequence, 0, 0);
 			ptr_app->decision_reason = is_temporary ? IDS_AUTO_TEMP : IDS_AUTO_PRODUCT;
 		}
 		else
@@ -267,6 +290,54 @@ static PR_LIST _app_product_owned (
 	_r_queuedlock_releaseshared (&lock_apps);
 
 	return apps;
+}
+
+// The old process can outlive the Store directory. Leave the drop in the log
+// and never create a permit for the retired path. Only retire its prompt when
+// the same component is already covered at a newer verified location.
+BOOLEAN _app_product_retiredalert (
+	_In_ PITEM_APP ptr_app,
+	_In_ PITEM_LOG ptr_log
+)
+{
+	PITEM_APP current;
+	PR_LIST owned;
+	ULONG error;
+	BOOLEAN retired = FALSE;
+
+	if (!ptr_log->is_default_block || ptr_log->direction != FWP_DIRECTION_OUTBOUND ||
+		!(_app_product_getmask () & PRODUCT_CODEX_MASK) || ptr_app->type != DATA_APP_REGULAR ||
+		ptr_app->app_hash != ptr_log->app_hash || !ptr_log->path || !ptr_app->original_path ||
+		!_r_str_isequal (&ptr_app->original_path->sr, &ptr_log->path->sr, TRUE) ||
+		!_app_product_stalepackage (ptr_log->path, NULL) ||
+		GetFileAttributesW (ptr_log->path->buffer) != INVALID_FILE_ATTRIBUTES)
+		return FALSE;
+
+	error = GetLastError ();
+	if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND)
+		return FALSE;
+
+	owned = _app_product_owned (PRODUCT_CODEX_MASK, 0);
+	_r_queuedlock_acquireshared (&lock_transaction);
+
+	if (_app_auto_eligible_locked (ptr_app))
+	{
+		for (ULONG_PTR i = 0; i < _r_obj_getlistsize (owned); i++)
+		{
+			current = _r_obj_getlistitem (owned, i);
+
+			if (current->product_mask && _app_product_previouspackage (ptr_log->path, current->original_path) &&
+				_wfp_apphaspermit_locked (current, ptr_log->direction, ptr_log->af))
+			{
+				retired = TRUE;
+				break;
+			}
+		}
+	}
+
+	_r_queuedlock_releaseshared (&lock_transaction);
+	_r_obj_dereference (owned);
+	return retired;
 }
 
 // A row created solely for discovery can be omitted from disk and removed
@@ -324,6 +395,7 @@ static BOOLEAN _app_product_withdraw (
 		}
 
 		ptr_app->permit_sequence = 0;
+		RtlZeroMemory (&ptr_app->permit_time, sizeof (FILETIME));
 		ptr_app->product_mask = 0;
 		ptr_app->product_temporary = FALSE;
 		ptr_app->auto_owner = 0;
@@ -376,8 +448,10 @@ BOOLEAN _app_product_revoke (
 
 // Refresh only known install layouts. A worker does the filesystem walk and
 // first signature check. Apply rechecks consent, app state and file identity.
-static VOID NTAPI _app_product_scan (
-	_In_ PVOID context
+static VOID _app_product_runscan (
+	_In_ HWND hwnd,
+	_In_ BOOLEAN package_only,
+	_In_ LONG registration
 )
 {
 	PRODUCT_SCAN scan = {0};
@@ -387,16 +461,15 @@ static VOID NTAPI _app_product_scan (
 	ULONG mask;
 	PR_LIST candidates;
 
-	scan.generation = _InterlockedCompareExchange (&product_generation, 0, 0);
 	if (_InterlockedCompareExchange (&product_stopping, 0, 0))
-	{
-		_InterlockedExchange (&scan_pending, 0);
 		return;
-	}
 
+	scan.package_only = package_only;
+	scan.registration = registration;
+	scan.generation = _InterlockedCompareExchange (&product_generation, 0, 0);
 	mask = _app_product_getmask ();
 	scan.paths = _r_obj_createlist (8, &_r_obj_dereference);
-	candidates = _app_product_discover (mask);
+	candidates = _app_product_discover (mask, package_only);
 
 	if (candidates)
 	{
@@ -425,13 +498,56 @@ static VOID NTAPI _app_product_scan (
 	scan.candidates = candidates;
 
 	if (scan.generation == _InterlockedCompareExchange (&product_generation, 0, 0))
-		_r_wnd_sendmessage ((HWND)context, 0, WM_APP_PRODUCT_SCAN, 0, (LPARAM)&scan);
+		_r_wnd_sendmessage (hwnd, 0, WM_APP_PRODUCT_SCAN, 0, (LPARAM)&scan);
 
 	if (candidates)
 		_r_obj_dereference (candidates);
 
 	_r_obj_dereference (scan.paths);
+}
+
+static VOID NTAPI _app_product_scan (
+	_In_ PVOID context
+)
+{
+	LONG generation = _InterlockedCompareExchange (&product_generation, 0, 0);
+
+	_app_product_runscan ((HWND)context, FALSE, _InterlockedCompareExchange (&package_generation, 0, 0));
 	_InterlockedExchange (&scan_pending, 0);
+
+	if (!product_stopping && generation != product_generation)
+		PostMessageW ((HWND)context, WM_TIMER, TIMER_PRODUCT_SCAN, 0);
+}
+
+// Coalesce bursts of Store changes independently of full discovery. A full
+// scan can still finish its non-Store work while the registration changes.
+static VOID NTAPI _app_product_packagescan (
+	_In_ PVOID context
+)
+{
+	LONG registration;
+
+	do
+	{
+		registration = _InterlockedCompareExchange (&package_generation, 0, 0);
+		_app_product_runscan ((HWND)context, TRUE, registration);
+		_InterlockedExchange (&package_pending, 0);
+	}
+	while (!product_stopping && registration != package_generation &&
+		!_InterlockedCompareExchange (&package_pending, 1, 0));
+}
+
+VOID _app_product_packagechanged (
+	_In_ HWND hwnd
+)
+{
+	if (product_stopping || !(_app_product_getmask () & (PRODUCT_DESKTOP | PRODUCT_CLI | PRODUCT_HELPERS)))
+		return;
+
+	_InterlockedIncrement (&package_generation);
+
+	if (_wfp_isfiltersinstalled () && !_InterlockedCompareExchange (&package_pending, 1, 0))
+		_r_workqueue_queueitem (&file_queue, &_app_product_packagescan, hwnd);
 }
 
 VOID _app_product_schedule (
@@ -472,6 +588,17 @@ VOID _app_product_schedule (
 		_r_workqueue_queueitem (&file_queue, &_app_product_scan, hwnd);
 }
 
+// A slower scan can miss a replacement granted by a faster one. Recheck
+// registration and the file before withdrawing any missing candidate.
+static BOOLEAN _app_product_shouldretire (
+	_In_ PITEM_APP app,
+	_In_ PR_LIST candidates
+)
+{
+	return _app_product_stalepackage (app->original_path, candidates) &&
+		(!_app_product_iscurrent (app) || _app_product_scope (app->original_path) != app->product_mask);
+}
+
 VOID _app_product_scanresult (
 	_In_ HWND hwnd,
 	_In_ PVOID context
@@ -479,16 +606,27 @@ VOID _app_product_scanresult (
 {
 	PPRODUCT_SCAN scan = context;
 	PITEM_APP app;
+	PR_LIST pending;
+	ULONG_PTR key = 0;
 	PR_STRING path;
 	ULONG group;
 	BOOLEAN temporary;
 
-	if (scan->generation != _InterlockedCompareExchange (&product_generation, 0, 0) ||
-		_wfp_isfiltersapplying () || !_wfp_isfiltersinstalled ())
+	if (scan->generation != _InterlockedCompareExchange (&product_generation, 0, 0))
 		return;
 
-	// Windows may retain files from an unregistered Store version. Compare
-	// with this scan's registered location before granting the new paths.
+	if (_wfp_isfiltersapplying ())
+	{
+		if (scan->package_only)
+			SetTimer (hwnd, TIMER_PRODUCT_RETRY, 250, NULL);
+
+		return;
+	}
+
+	if (!_wfp_isfiltersinstalled ())
+		return;
+
+	// Windows may retain files from an unregistered Store version.
 	PR_LIST owned = _app_product_owned (PRODUCT_CODEX_MASK, 0);
 	PR_LIST stale = _r_obj_createlist (4, NULL);
 
@@ -496,7 +634,7 @@ VOID _app_product_scanresult (
 	{
 		app = _r_obj_getlistitem (owned, i);
 
-		if (_app_product_stalepackage (app->original_path, scan->candidates))
+		if (scan->registration == package_generation && _app_product_shouldretire (app, scan->candidates))
 			_r_obj_addlistitem (stale, app, NULL);
 	}
 
@@ -532,4 +670,22 @@ VOID _app_product_scanresult (
 
 		_r_obj_dereference (app);
 	}
+
+	// Alerts from retired versions may have arrived before their replacement
+	// was granted. Snapshot references before changing the notification UI.
+	pending = _r_obj_createlist (4, &_r_obj_dereference);
+	_r_queuedlock_acquireshared (&lock_apps);
+
+	while (_r_obj_enumhashtablepointer (apps_table, (PVOID_PTR)&app, NULL, &key))
+	{
+		if (app->notification && !app->is_enabled && app->type == DATA_APP_REGULAR)
+			_r_obj_addlistitem (pending, _r_obj_reference (app), NULL);
+	}
+
+	_r_queuedlock_releaseshared (&lock_apps);
+
+	for (ULONG_PTR i = 0; i < _r_obj_getlistsize (pending); i++)
+		_app_notify_reconcile (_r_obj_getlistitem (pending, i));
+
+	_r_obj_dereference (pending);
 }

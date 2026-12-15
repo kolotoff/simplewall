@@ -107,7 +107,8 @@ BOOLEAN _app_notify_addobject (
 	notification_timeout = _r_config_getlong64 (L"NotificationsTimeout", NOTIFY_TIMEOUT_DEFAULT, NULL);
 	current_time = _r_unixtime_now ();
 	if (ptr_app->is_silent || (ptr_app->auto_block_owner && ptr_log->is_default_block) ||
-		_app_auto_covered (ptr_app, ptr_log) || (notification_timeout > 0 && current_time - ptr_app->last_notify <= notification_timeout))
+		(notification_timeout > 0 && current_time - ptr_app->last_notify <= notification_timeout) ||
+		_app_auto_covered (ptr_app, ptr_log) || _app_product_retiredalert (ptr_app, ptr_log))
 	{
 		_r_obj_dereference (ptr_app);
 		return FALSE;
@@ -133,7 +134,8 @@ VOID _app_notify_reconcile (
 {
 	HWND hwnd;
 
-	if (!ptr_app->notification || !_app_auto_covered (ptr_app, ptr_app->notification))
+	if (!ptr_app->notification || (!_app_auto_covered (ptr_app, ptr_app->notification) &&
+		!_app_product_retiredalert (ptr_app, ptr_app->notification)))
 		return;
 
 	// A product approval dialog can still own the foreground. Its caller
@@ -144,6 +146,24 @@ VOID _app_notify_reconcile (
 		return;
 
 	_app_notify_freeobject (hwnd, ptr_app);
+}
+
+static VOID _app_notify_dismiss (
+	_In_ HWND hwnd
+)
+{
+	PITEM_APP app = _app_getappitem (_app_notify_getapp_id (hwnd));
+
+	if (app)
+	{
+		// Dismiss only the displayed event. Keep other queued apps and
+		// allow fresh events after the ordinary notification timeout.
+		app->last_notify = _r_unixtime_now ();
+		_r_obj_clearreference ((PVOID_PTR)&app->notification);
+		_r_obj_dereference (app);
+	}
+
+	DestroyWindow (hwnd);
 }
 
 VOID _app_notify_freeobject (
@@ -218,12 +238,12 @@ ULONG _app_notify_getnextapp_id (
 	PNOTIFY_CONTEXT context;
 	PITEM_APP ptr_app = NULL;
 	ULONG_PTR enum_key = 0;
-	ULONG app_hash = 0;
+	ULONG next_hash = 0;
 
 	context = _app_notify_getcontext (hwnd);
 
-	if (context)
-		app_hash = context->app_hash;
+	if (!context)
+		return 0;
 
 	_r_queuedlock_acquireshared (&lock_apps);
 
@@ -233,20 +253,20 @@ ULONG _app_notify_getnextapp_id (
 			continue;
 
 		// exclude current app from enumeration
-		if (ptr_app->app_hash == app_hash)
+		if (ptr_app->app_hash == context->app_hash)
 			continue;
 
-		app_hash = ptr_app->app_hash;
+		next_hash = ptr_app->app_hash;
 
 		break;
 	}
 
 	_r_queuedlock_releaseshared (&lock_apps);
 
-	if (context)
-		context->app_hash = app_hash;
+	if (next_hash)
+		context->app_hash = next_hash;
 
-	return app_hash;
+	return next_hash;
 }
 
 VOID _app_notify_setapp_icon (
@@ -889,8 +909,8 @@ INT_PTR CALLBACK NotificationProc (
 
 		case WM_CLOSE:
 		{
-			DestroyWindow (hwnd);
-			break;
+			_app_notify_dismiss (hwnd);
+			return TRUE;
 		}
 
 		case WM_DESTROY:
@@ -1323,8 +1343,8 @@ INT_PTR CALLBACK NotificationProc (
 			{
 				case IDCANCEL: // process Esc key
 				{
-					DestroyWindow (hwnd);
-					break;
+					_app_notify_dismiss (hwnd);
+					return TRUE;
 				}
 
 				case IDC_FILE_TEXT:

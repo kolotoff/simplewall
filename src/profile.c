@@ -2819,6 +2819,14 @@ BOOLEAN _app_autorules_applydecision (
 		!_app_autorules_find (ptr_app, decision->signature, &is_allow, &owner))
 		goto CleanupExit;
 
+	// A folder wildcard can match a removed Store path. Do not start a
+	// doomed permit transaction or turn the old row into a permanent allow.
+	if (is_allow && decision->event && _app_product_retiredalert (ptr_app, decision->event))
+	{
+		ptr_app->decision_reason = IDS_AUTO_REVOKED;
+		goto CleanupExit;
+	}
+
 	_r_queuedlock_acquireexclusive (&lock_profile);
 	_r_queuedlock_acquireexclusive (&lock_transaction);
 	ptr_app->is_enabled = is_allow;
@@ -2832,7 +2840,6 @@ BOOLEAN _app_autorules_applydecision (
 
 	if (is_applied)
 	{
-		ptr_app->permit_sequence = is_allow ? _InterlockedCompareExchange64 (&log_event_sequence, 0, 0) : 0;
 		ptr_app->decision_reason = decision->group ? IDS_AUTO_DENIED : (decision->signature ? IDS_AUTO_SIGNER : IDS_AUTO_PATH);
 	}
 	else
@@ -3139,6 +3146,7 @@ BOOLEAN _app_autorules_createfromnotify (
 {
 	PITEM_AUTORULE ptr_rule = NULL;
 	PITEM_APP ptr_app, ptr_item = NULL;
+	PITEM_LOG pending, event;
 	PR_STRING pattern, signature, unexpanded;
 	PR_LIST apps;
 	ULONG_PTR enum_key = 0;
@@ -3182,10 +3190,13 @@ BOOLEAN _app_autorules_createfromnotify (
 		}
 	}
 
-	_r_obj_dereference (ptr_app);
-
 	if (!ptr_rule)
+	{
+		_r_obj_dereference (ptr_app);
 		return FALSE;
+	}
+
+	pending = _r_obj_referencesafe (ptr_app->notification);
 
 	if (is_allow)
 	{
@@ -3202,6 +3213,9 @@ BOOLEAN _app_autorules_createfromnotify (
 			ptr_rule->is_allow = TRUE;
 			_r_queuedlock_releaseexclusive (&lock_autorules);
 			_r_show_message (hwnd, MB_OK | MB_ICONERROR, NULL, _r_locale_getstring (IDS_PRODUCT_ERROR));
+			if (pending)
+				_r_obj_dereference (pending);
+			_r_obj_dereference (ptr_app);
 			return FALSE;
 		}
 
@@ -3233,29 +3247,52 @@ BOOLEAN _app_autorules_createfromnotify (
 		if (!ptr_item)
 			continue;
 
-		// apps waiting for an answer get a real signature check, the rest use the cache
-		if (_app_autorules_applytoapp (hwnd, ptr_item, (ptr_item->notification != NULL) || (ptr_item->app_hash == app_hash), ptr_item->notification))
+		// A synchronous decision may process another UI message. Never clear
+		// an event that arrived while applying the previous one.
+		event = _r_obj_referencesafe (ptr_item->notification);
+
+		if (_app_autorules_applytoapp (hwnd, ptr_item, event != NULL || ptr_item->app_hash == app_hash, event))
 		{
-			if (ptr_item->notification)
+			if (event && ptr_item->notification == event)
 				_r_obj_clearreference ((PVOID_PTR)&ptr_item->notification);
 
 			is_changed = TRUE;
 		}
+
+		if (event)
+			_r_obj_dereference (event);
 	}
 
 	_r_obj_dereference (apps);
 
-	// show the next pending notification, or close the window
-	if (_app_notify_getnextapp_id (hwnd) != 0)
+	_app_profile_save (NULL);
+
+	// A scan may already have advanced the window. An unresolved decision
+	// stays visible, without re-showing the same event as a new alert.
+	if (hwnd == _app_notify_getwindow (NULL))
 	{
-		_app_notify_refresh (hwnd);
-	}
-	else
-	{
-		DestroyWindow (hwnd);
+		ptr_item = _app_getappitem (_app_notify_getapp_id (hwnd));
+
+		if (ptr_item)
+		{
+			if (!ptr_item->notification)
+				_app_notify_freeobject (hwnd, ptr_item);
+			else if (ptr_item == ptr_app && ptr_item->notification == pending)
+			{
+				_app_notify_reconcile (ptr_item);
+
+				if (ptr_item->notification == pending)
+					_r_show_message (hwnd, MB_OK | MB_ICONWARNING, NULL, _r_locale_getstring (IDS_AUTO_FAILED));
+			}
+
+			_r_obj_dereference (ptr_item);
+		}
 	}
 
-	_app_profile_save (NULL);
+	if (pending)
+		_r_obj_dereference (pending);
+
+	_r_obj_dereference (ptr_app);
 
 	return is_changed;
 }

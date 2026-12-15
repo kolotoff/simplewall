@@ -260,9 +260,9 @@ BOOLEAN _wfp_clearproductfilters ()
 	return is_success;
 }
 
-// Called outside lock_transaction. The UI must see a committed permit for the
+// Caller holds lock_transaction. The UI must see a committed permit for the
 // event's ALE layer, even if an earlier apply reported success.
-BOOLEAN _wfp_apphaspermit (
+BOOLEAN _wfp_apphaspermit_locked (
 	_In_ PITEM_APP ptr_app,
 	_In_ FWP_DIRECTION direction,
 	_In_ ADDRESS_FAMILY af
@@ -283,8 +283,6 @@ BOOLEAN _wfp_apphaspermit (
 		layer = af == AF_INET ? &FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4 : &FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6;
 	else
 		return FALSE;
-
-	_r_queuedlock_acquireshared (&lock_transaction);
 
 	if (!ptr_app->is_enabled || ptr_app->is_haveerrors || _r_obj_isempty (ptr_app->guids))
 		goto CleanupExit;
@@ -339,8 +337,6 @@ BOOLEAN _wfp_apphaspermit (
 	}
 
 CleanupExit:
-
-	_r_queuedlock_releaseshared (&lock_transaction);
 
 	if (current)
 		_r_obj_dereference (current);
@@ -1784,6 +1780,7 @@ BOOLEAN _wfp_rebindproductfilters ()
 			app->product_expiry = old->product_expiry;
 			app->product_file = old->product_file;
 			app->permit_sequence = old->permit_sequence;
+			app->permit_time = old->permit_time;
 			app->decision_reason = old->decision_reason;
 			_r_obj_setlistitem (product_apps, i - 1, _r_obj_reference (app));
 		}
@@ -1819,6 +1816,8 @@ static BOOLEAN _wfp_replacefilters (
 	PWFP_FILTER_UPDATE ptr_update;
 	PR_ARRAY updates, old_guids, old_callouts = NULL, global_guids = NULL, current_guids;
 	BOOLEAN is_success = FALSE;
+	FILETIME commit_time;
+	LONG64 commit_sequence;
 	ULONG status;
 
 	if (is_full)
@@ -1940,6 +1939,10 @@ static BOOLEAN _wfp_replacefilters (
 	if (!_wfp_transact_commit (engine_handle, DBG_ARG_VAR))
 		goto RestoreSecurity;
 
+	// Publish one cutoff for the whole transaction, before the per-filter
+	// security updates. Never advance it for an aborted replacement.
+	GetSystemTimeAsFileTime (&commit_time);
+	commit_sequence = _InterlockedCompareExchange64 (&log_event_sequence, 0, 0);
 	is_success = TRUE;
 
 	if (removed_guids && !_wfp_retireproductfilters (removed_guids))
@@ -1982,6 +1985,17 @@ static BOOLEAN _wfp_replacefilters (
 			}
 
 			ptr_update->app->is_haveerrors = ptr_update->has_error;
+
+			if (!_r_obj_isempty (ptr_update->guids))
+			{
+				ptr_update->app->permit_sequence = commit_sequence;
+				ptr_update->app->permit_time = commit_time;
+			}
+			else
+			{
+				ptr_update->app->permit_sequence = 0;
+				RtlZeroMemory (&ptr_update->app->permit_time, sizeof (FILETIME));
+			}
 		}
 		else
 		{
@@ -2236,10 +2250,6 @@ static BOOLEAN _wfp_installfilters (
 				// grant. A failed replacement transaction keeps its old pair.
 				if (ptr_app->is_haveerrors && !_wfp_retireproductfilters (ptr_app->guids))
 					is_success = FALSE;
-			}
-			else
-			{
-				ptr_app->permit_sequence = _InterlockedCompareExchange64 (&log_event_sequence, 0, 0);
 			}
 
 			_r_obj_clearlist (product);

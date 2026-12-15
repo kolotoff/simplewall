@@ -17,6 +17,11 @@
 #define PRODUCT_VS_MASK (PRODUCT_VS | PRODUCT_VS_UPDATER)
 #define PRODUCT_ALL (PRODUCT_CODEX_MASK | PRODUCT_VS_MASK)
 
+BOOLEAN _app_product_previouspackage (
+	_In_ PR_STRING path,
+	_In_ PR_STRING current
+);
+
 BOOLEAN _app_product_stalepackage (
 	_In_ PR_STRING path,
 	_In_opt_ PR_LIST candidates
@@ -50,5 +55,6 @@ ULONG _app_product_identify_ex (
 
 // The returned list owns its candidate paths. Verify each before granting access.
 PR_LIST _app_product_discover (
-	_In_ ULONG mask
+	_In_ ULONG mask,
+	_In_ BOOLEAN package_only
 );

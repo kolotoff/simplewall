@@ -307,6 +307,10 @@ VOID _app_product_schedule (
 	_In_ HWND hwnd
 );
 
+VOID _app_product_packagechanged (
+	_In_ HWND hwnd
+);
+
 VOID _app_product_scanresult (
 	_In_ HWND hwnd,
 	_In_ PVOID context
@@ -358,6 +362,11 @@ BOOLEAN _app_auto_eligible (
 );
 
 BOOLEAN _app_auto_covered (
+	_In_ PITEM_APP ptr_app,
+	_In_ PITEM_LOG ptr_log
+);
+
+BOOLEAN _app_product_retiredalert (
 	_In_ PITEM_APP ptr_app,
 	_In_ PITEM_LOG ptr_log
 );

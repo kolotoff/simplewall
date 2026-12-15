@@ -46,7 +46,7 @@ BOOLEAN _wfp_clearproductfilters ();
 
 BOOLEAN _wfp_rebindproductfilters ();
 
-BOOLEAN _wfp_apphaspermit (
+BOOLEAN _wfp_apphaspermit_locked (
 	_In_ PITEM_APP ptr_app,
 	_In_ FWP_DIRECTION direction,
 	_In_ ADDRESS_FAMILY af

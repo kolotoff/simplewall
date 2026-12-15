@@ -215,7 +215,15 @@ static VOID check_discovery (
 	_r_obj_dereference (old);
 
 	EXPECT (contains (paths, fixture), L"Unsigned temporary updater fixture");
-	subset = _app_product_discover (0);
+	subset = _app_product_discover (PRODUCT_ALL, TRUE);
+	EXPECT (!contains (subset, fixture), L"Store change skips unrelated updater discovery");
+	for (ULONG_PTR i = 0; i < _r_obj_getlistsize (subset); i++)
+	{
+		path = _r_obj_getlistitem (subset, i);
+		EXPECT (contains (paths, path) && _app_product_stalepackage (path, NULL), L"Only Store entries in priority scan");
+	}
+	_r_obj_dereference (subset);
+	subset = _app_product_discover (0, FALSE);
 	EXPECT (!_r_obj_getlistsize (subset), L"No components selected");
 	_r_obj_dereference (subset);
 
@@ -253,7 +261,7 @@ static VOID check_discovery (
 	{
 		ULONG mask = 1u << j;
 
-		subset = _app_product_discover (mask);
+		subset = _app_product_discover (mask, FALSE);
 		EXPECT (_r_obj_getlistsize (subset) == verified[j] + (mask == PRODUCT_VS_UPDATER), L"Component count");
 
 		for (ULONG_PTR i = 0; i < _r_obj_getlistsize (subset); i++)
@@ -301,7 +309,7 @@ static DWORD WINAPI send_scan (
 	_In_ LPVOID context
 )
 {
-	PR_LIST paths = _app_product_discover (PRODUCT_DESKTOP);
+	PR_LIST paths = _app_product_discover (PRODUCT_DESKTOP, TRUE);
 	LRESULT delivered = SendMessageW ((HWND)context, WM_APP_PRODUCT_SCAN, 0, (LPARAM)paths);
 	_r_obj_dereference (paths);
 
@@ -387,9 +395,11 @@ int wmain (int argc, wchar_t **argv)
 
 	fixture = _r_obj_concatstrings (2, argv[1], L"\\fixture1.tmp" DOWNLOAD);
 	check_policy (fixture);
+	check_package_scan ();
+	check_notifications (argv[1]);
 	check_filters (fixture);
 	check_rebind (fixture);
-	paths = _app_product_discover (PRODUCT_ALL);
+	paths = _app_product_discover (PRODUCT_ALL, FALSE);
 	check_installed (paths, argv[3]);
 	check_discovery (paths, fixture);
 	_r_obj_dereference (paths);

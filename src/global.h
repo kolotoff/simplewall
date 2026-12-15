@@ -116,6 +116,7 @@ DECLSPEC_SELECTANY const LONG64 timer_array[] =
 
 #define TIMER_WAIT_FOR_FILTERS 2
 #define TIMER_PRODUCT_SCAN 3
+#define TIMER_PRODUCT_RETRY 4
 
 DECLSPEC_SELECTANY volatile LONG64 log_event_sequence = 0;
 

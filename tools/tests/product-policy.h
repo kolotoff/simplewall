@@ -1,13 +1,144 @@
 // Included only in the isolated console test. Simulate firewall results and
 // user decisions. The policy, file stamp and XML routines are production code.
 static volatile LONG product_selection, product_generation;
+static volatile LONG package_generation, package_pending, product_stopping;
 static BOOLEAN has_timer, has_rule, has_permit;
+static NOTIFY_CONTEXT popup;
+static ULONG closes;
+static ULONG queued, scans;
+
+static VOID _app_product_runscan (
+	_In_ HWND hwnd,
+	_In_ BOOLEAN package_only,
+	_In_ LONG registration
+)
+{
+	EXPECT (package_only && registration == package_generation, L"Priority scan takes latest registration");
+	if (++scans == 1)
+		_app_product_packagechanged (hwnd);
+}
 
 #define _app_getappinfo(app, type, output, size) ((*(output) = _r_obj_referencesafe ((app)->hash)) != NULL)
 #define _app_istimerset(app) has_timer
 #define _app_isapphaverule(hash, enabled) has_rule
-#define _wfp_apphaspermit(app, dir, family) (has_permit && (dir) == FWP_DIRECTION_OUTBOUND && (family) == AF_INET)
+#define _wfp_apphaspermit_locked(app, dir, family) (has_permit && (dir) == FWP_DIRECTION_OUTBOUND && (family) == AF_INET)
+#define _app_notify_getcontext(window) (&popup)
+#define _app_getappitem(hash) ((PITEM_APP)_r_obj_findhashtablepointer (apps_table, hash))
+#define DestroyWindow(window) (++closes)
+#define _wfp_isfiltersinstalled() TRUE
+#define _r_workqueue_queueitem(queue, worker, context) (++queued)
 #include "product-policy.inc"
+#undef _r_workqueue_queueitem
+#undef _wfp_isfiltersinstalled
+#undef DestroyWindow
+#undef _app_getappitem
+#undef _app_notify_getcontext
+
+static VOID check_package_scan ()
+{
+	LONG generation;
+	ITEM_APP app = {0};
+	PR_LIST paths, empty;
+
+	_app_product_loadmask (PRODUCT_DAEMON);
+	_app_product_packagechanged (NULL);
+	EXPECT (!queued, L"Standalone selection skips Store scan");
+	_app_product_loadmask (PRODUCT_ALL);
+	generation = product_generation;
+	_app_product_packagechanged (NULL);
+	_app_product_packagechanged (NULL);
+	EXPECT (queued == 1 && package_pending, L"Coalesce changes while priority worker queued");
+	_app_product_packagescan (NULL);
+	EXPECT (!package_pending && queued == 1 && scans == 2, L"Replay change during priority scan");
+	EXPECT (generation == product_generation, L"Store change does not cancel full discovery");
+
+	paths = _app_product_discover (PRODUCT_DESKTOP, TRUE);
+	empty = _r_obj_createlist (1, NULL);
+	app.product_mask = PRODUCT_DESKTOP;
+
+	for (ULONG_PTR i = 0; i < _r_obj_getlistsize (paths); i++)
+	{
+		app.original_path = _r_obj_getlistitem (paths, i);
+		EXPECT (_app_product_filestamp (app.original_path, &app.product_file), L"Stamp registered Store executable");
+		EXPECT (!_app_product_shouldretire (&app, empty), L"Older scan cannot retire a verified replacement");
+		app.product_file.nFileSizeLow++;
+		EXPECT (_app_product_shouldretire (&app, empty), L"Changed identity can still be retired");
+	}
+
+	_r_obj_dereference (empty);
+	_r_obj_dereference (paths);
+}
+
+static VOID check_notifications (
+	_In_ LPCWSTR root
+)
+{
+	PITEM_APP old = _r_obj_allocate (sizeof (ITEM_APP), NULL);
+	PITEM_APP replacement = _r_obj_allocate (sizeof (ITEM_APP), NULL);
+	PITEM_LOG event = _r_obj_allocate (sizeof (ITEM_LOG), NULL);
+	PR_STRING path;
+
+	_app_product_loadmask (PRODUCT_CLI);
+	apps_table = _r_obj_createhashtablepointer (2);
+	old->app_hash = event->app_hash = popup.app_hash = 42;
+	replacement->app_hash = 43;
+	old->type = replacement->type = DATA_APP_REGULAR;
+	old->original_path = event->path = _r_obj_concatstrings (2, root, L"\\OpenAI.Codex_26.12.9.0_x64__2p2nqsd0c76g0\\app\\resources\\codex.exe");
+	replacement->original_path = _r_obj_concatstrings (2, root, L"\\openai.codex_26.12.10.0_x64__2p2nqsd0c76g0\\app\\resources\\codex.exe");
+	replacement->product_mask = PRODUCT_CLI;
+	replacement->is_enabled = TRUE;
+	_r_obj_addhashtablepointer (apps_table, old->app_hash, old);
+	_r_obj_addhashtablepointer (apps_table, replacement->app_hash, replacement);
+	event->is_default_block = TRUE;
+	event->direction = FWP_DIRECTION_OUTBOUND;
+	event->af = AF_INET;
+	old->notification = event;
+	has_permit = TRUE;
+
+	EXPECT (_app_product_retiredalert (old, event), L"Missing old Store executable with verified replacement");
+	EXPECT (!_app_product_previouspackage (replacement->original_path, old->original_path), L"Newer version still pending");
+	EXPECT (!_app_product_previouspackage (event->path, event->path), L"Same version");
+	path = _r_obj_concatstrings (2, root, L"\\OpenAI.Codex_26.12.9.0_x64__2p2nqsd0c76g0\\app\\ChatGPT.exe");
+	EXPECT (!_app_product_previouspackage (path, replacement->original_path), L"Different executable");
+	_r_obj_dereference (path);
+	path = _r_obj_concatstrings (2, root, L"\\OpenAI.Codex_26.12.9.0_x64__other\\app\\resources\\codex.exe");
+	EXPECT (!_app_product_previouspackage (path, replacement->original_path), L"Different family");
+	_r_obj_dereference (path);
+	path = _r_obj_concatstrings (2, root, L"\\OpenAI.Codex_1.2.3.4\\extra_x64__2p2nqsd0c76g0\\app\\resources\\codex.exe");
+	EXPECT (!_app_product_previouspackage (path, replacement->original_path), L"Different directory");
+	_r_obj_dereference (path);
+	has_permit = FALSE;
+	EXPECT (!_app_product_retiredalert (old, event), L"No replacement permit");
+	has_permit = TRUE;
+	event->is_default_block = FALSE;
+	EXPECT (!_app_product_retiredalert (old, event), L"Unrelated filter stays visible");
+	event->is_default_block = TRUE;
+	event->direction = FWP_DIRECTION_INBOUND;
+	EXPECT (!_app_product_retiredalert (old, event), L"Inbound alert stays visible");
+	event->direction = FWP_DIRECTION_OUTBOUND;
+	event->af = AF_INET6;
+	EXPECT (!_app_product_retiredalert (old, event), L"Replacement needs matching IP family");
+	event->af = AF_INET;
+	has_rule = TRUE;
+	EXPECT (!_app_product_retiredalert (old, event), L"Keep custom rule notifications");
+	has_rule = FALSE;
+	old->manual_override = TRUE;
+	EXPECT (!_app_product_retiredalert (old, event), L"Retain independent decision");
+	old->manual_override = FALSE;
+
+	EXPECT (!_app_notify_getnextapp_id (NULL), L"Single unresolved alert cannot select itself");
+	replacement->notification = _r_obj_allocate (sizeof (ITEM_LOG), NULL);
+	EXPECT (_app_notify_getnextapp_id (NULL) == 43, L"Select another pending app");
+	_app_notify_dismiss (NULL);
+	EXPECT (closes == 1 && !replacement->notification && old->notification == event, L"Close removes only displayed alert");
+	EXPECT (!replacement->is_silent && replacement->is_enabled && replacement->last_notify, L"Close preserves permissions and notifications");
+	EXPECT (_app_notify_getnextapp_id (NULL) == 42, L"Other app still pending");
+	_app_notify_dismiss (NULL);
+	EXPECT (closes == 2 && !_app_notify_getnextapp_id (NULL), L"No dismissed events left");
+	_r_obj_dereference (replacement->original_path);
+	_r_obj_dereference (old->original_path);
+	_r_obj_clearreference ((PVOID_PTR)&apps_table);
+}
 
 static VOID check_read (
 	_In_reads_bytes_ (length) PVOID data,
@@ -156,7 +287,8 @@ static VOID check_policy (
 	EXPECT (!_app_product_iscurrent (&app), L"Consent removed");
 
 	app.is_enabled = TRUE;
-	log_event_sequence = 20;
+	app.permit_sequence = 20;
+	app.permit_time.dwLowDateTime = 500;
 	_app_recordmanual (&app);
 	EXPECT (!app.product_mask && app.manual_override && !app.product_temporary, L"Manual ownership");
 	has_permit = TRUE;
@@ -165,7 +297,17 @@ static VOID check_policy (
 		EXPECT (_app_auto_covered (&app, &event), L"Queued default block");
 
 	EXPECT (!_app_auto_covered (&app, &event), L"Later block");
-	event.event_sequence = 1;
+	event.received_time.dwLowDateTime = 510;
+	EXPECT (!_app_auto_covered (&app, &event), L"Missing WFP timestamp");
+	event.event_time.dwLowDateTime = 501;
+	EXPECT (!_app_auto_covered (&app, &event), L"After commit within the same second");
+	event.event_time.dwLowDateTime = 500;
+	EXPECT (!_app_auto_covered (&app, &event), L"Ambiguous timestamp at commit");
+	event.event_time.dwLowDateTime = 499;
+	EXPECT (_app_auto_covered (&app, &event), L"Earlier block delivered after commit");
+	event.received_time.dwLowDateTime = 490;
+	EXPECT (!_app_auto_covered (&app, &event), L"Clock went backwards");
+	event.received_time.dwLowDateTime = 510;
 	has_permit = FALSE;
 	EXPECT (!_app_auto_covered (&app, &event), L"No committed permit");
 	has_permit = TRUE;
@@ -185,5 +327,5 @@ static VOID check_policy (
 	EXPECT (!_app_auto_covered (&app, &event), L"Different app");
 	app.is_enabled = FALSE;
 	_app_recordmanual (&app);
-	EXPECT (!_app_auto_eligible (&app) && !app.permit_sequence, L"Manual block");
+	EXPECT (!_app_auto_eligible (&app) && !app.permit_sequence && !app.permit_time.dwLowDateTime, L"Manual block");
 }

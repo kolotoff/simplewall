@@ -268,6 +268,69 @@ static BOOLEAN _app_product_isdirectoryname (
 		CompareStringOrdinal (name + i, (INT)(length - i), CODEX_ARM64, -1, TRUE) == CSTR_EQUAL;
 }
 
+// The replacement must already have a verified Store grant. Only the four
+// version numbers may change. Never generalize the directory or executable.
+static BOOLEAN _app_product_packageversion (
+	_Inout_ LPCWSTR *cursor,
+	_Out_ PULONG64 version
+)
+{
+	LPCWSTR name = *cursor;
+	ULONG64 value = 0;
+
+	for (ULONG part = 0; part < 4; part++)
+	{
+		ULONG number = 0;
+
+		if (*name < L'0' || *name > L'9')
+			return FALSE;
+
+		while (*name >= L'0' && *name <= L'9')
+		{
+			number = number * 10 + (*name++ - L'0');
+
+			if (number > USHRT_MAX)
+				return FALSE;
+		}
+
+		if (*name++ != (part == 3 ? L'_' : L'.'))
+			return FALSE;
+
+		value = (value << 16) | number;
+	}
+
+	*cursor = name;
+	*version = value;
+	return TRUE;
+}
+
+BOOLEAN _app_product_previouspackage (
+	_In_ PR_STRING path,
+	_In_ PR_STRING current
+)
+{
+	ULONG_PTR start;
+	ULONG64 previous_version, current_version;
+	LPCWSTR previous_name, current_name;
+
+	start = _r_str_findstring2 (&current->sr, L"\\OpenAI.Codex_", TRUE);
+	if (start == SIZE_MAX)
+		return FALSE;
+
+	start += RTL_NUMBER_OF (L"\\OpenAI.Codex_") - 1;
+
+	if (_r_str_getlength2 (&path->sr) <= start ||
+		CompareStringOrdinal (path->buffer, (INT)start, current->buffer, (INT)start, TRUE) != CSTR_EQUAL)
+		return FALSE;
+
+	previous_name = path->buffer + start;
+	current_name = current->buffer + start;
+
+	return _app_product_packageversion (&previous_name, &previous_version) &&
+		_app_product_packageversion (&current_name, &current_version) && previous_version < current_version &&
+		CompareStringOrdinal (previous_name, -1, current_name, -1, TRUE) == CSTR_EQUAL;
+}
+
 BOOLEAN _app_product_stalepackage (
 	_In_ PR_STRING path,
 	_In_opt_ PR_LIST candidates
@@ -739,7 +802,8 @@ static VOID _app_product_enumerate (
 }
 
 PR_LIST _app_product_discover (
-	_In_ ULONG mask
+	_In_ ULONG mask,
+	_In_ BOOLEAN package_only
 )
 {
 	const PRODUCT_LOCATION *location;
@@ -759,7 +823,7 @@ PR_LIST _app_product_discover (
 	{
 		location = &product_locations[i];
 
-		if (!(sources & location->source))
+		if (!(sources & location->source) || (package_only && location->source != SOURCE_PACKAGE))
 			continue;
 
 		root = _app_product_getroot (location);

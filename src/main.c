@@ -2220,8 +2220,14 @@ INT_PTR CALLBACK DlgProc (
 
 		case WM_PACKAGE_CHANGED:
 		{
+			if (wparam == DATA_APP_UWP)
+				_app_product_packagechanged (hwnd);
+
 			_app_package_refresh (hwnd, (ENUM_TYPE_DATA)wparam);
-			_app_product_schedule (hwnd);
+
+			if (wparam != DATA_APP_UWP)
+				_app_product_schedule (hwnd);
+
 			return TRUE;
 		}
 
@@ -2298,6 +2304,17 @@ INT_PTR CALLBACK DlgProc (
 
 		case WM_TIMER:
 		{
+			if (wparam == TIMER_PRODUCT_RETRY)
+			{
+				if (!_wfp_isfiltersapplying ())
+				{
+					KillTimer (hwnd, TIMER_PRODUCT_RETRY);
+					_app_product_packagechanged (hwnd);
+				}
+
+				return TRUE;
+			}
+
 			if (wparam == TIMER_PRODUCT_SCAN)
 			{
 				_app_product_schedule (hwnd);
@@ -2356,6 +2373,7 @@ INT_PTR CALLBACK DlgProc (
 		case WM_DESTROY:
 		{
 			KillTimer (hwnd, TIMER_PRODUCT_SCAN);
+			KillTimer (hwnd, TIMER_PRODUCT_RETRY);
 			_app_product_stop ();
 			_app_filemonitor_stop ();
 			_app_network_stop ();

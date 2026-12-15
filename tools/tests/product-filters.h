@@ -91,6 +91,7 @@ static VOID check_rebind (
 	old->product_mask = replacement->product_restore = PRODUCT_CLI;
 	old->is_enabled = TRUE;
 	old->permit_sequence = 85;
+	old->permit_time.dwLowDateTime = 123;
 	replacement->is_silent = TRUE;
 	old->guids = active;
 	replacement->guids = empty;
@@ -100,6 +101,7 @@ static VOID check_rebind (
 	EXPECT (_wfp_isproductkey (&key) && !_wfp_isproductkey (&other), L"Separate ordinary and dynamic keys");
 	EXPECT (_wfp_rebindproductfilters () && !retired, L"Refresh preserves unchanged grant");
 	EXPECT (replacement->guids == active && replacement->is_enabled && replacement->permit_sequence == 85, L"Transfer grant");
+	EXPECT (replacement->permit_time.dwLowDateTime == 123, L"Preserve commit time through profile refresh");
 	EXPECT (_r_obj_getlistitem (product_apps, 0) == replacement && _wfp_isproductkey (&key), L"New record owns keys");
 	_app_product_loadmask (0);
 	EXPECT (_wfp_rebindproductfilters () && retired, L"Withdraw excluded grant on refresh");

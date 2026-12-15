@@ -587,6 +587,7 @@ VOID CALLBACK _wfp_logcallback (
 	ULONG filter_weight = 0;
 	BOOLEAN is_myprovider = FALSE, is_default_block;
 	LONG64 event_sequence = _InterlockedIncrement64 (&log_event_sequence);
+	FILETIME received_time;
 	ULONG status;
 
 	if ((log->filter_id) == 0 || (log->layer_id) == 0)
@@ -594,6 +595,8 @@ VOID CALLBACK _wfp_logcallback (
 
 	if (log->is_allow && _r_config_getboolean (L"IsExcludeClassifyAllow", TRUE, NULL))
 		return;
+
+	GetSystemTimeAsFileTime (&received_time);
 
 	status = FwpmLayerGetById0 (_wfp_getenginehandle (), log->layer_id, &layer_ptr);
 
@@ -679,6 +682,8 @@ VOID CALLBACK _wfp_logcallback (
 	ptr_log = (PITEM_LOG)_r_obj_allocate (sizeof (ITEM_LOG), &_app_dereferencelog);
 
 	// copy date and time
+	ptr_log->event_time = log->timestamp;
+	ptr_log->received_time = received_time;
 	ptr_log->timestamp = _r_unixtime_from_filetime (&log->timestamp);
 
 	// check token for null (not an appcontainer) (HACK!!!)

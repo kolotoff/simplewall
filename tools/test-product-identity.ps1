@@ -44,14 +44,16 @@ try {
     $sources = @{
         'product_policy.c' = '_app_product_getmask', '_app_product_loadmask', '_app_recordmanual', '_app_auto_eligible_locked', '_app_auto_eligible',
             '_app_auto_covered', '_app_product_filestamp', '_app_product_iscurrent', '_app_product_blockowner',
-            '_app_product_action', '_app_product_isgenerated'
+            '_app_product_action', '_app_product_isgenerated', '_app_product_owned', '_app_product_retiredalert',
+            '_app_product_packagescan', '_app_product_packagechanged', '_app_product_shouldretire'
+        'notifications.c' = '_app_notify_getapp_id', '_app_notify_getnextapp_id', '_app_notify_dismiss'
         'db.c' = '_app_db_parse_products', '_app_db_save_products'
         'profile.c' = '_app_autorules_clearblocks'
     }
     $functions = foreach ($source in $sources.Keys) {
         $contents = Get-Content -LiteralPath (Join-Path $root "src/$source") -Raw
         foreach ($name in $sources[$source]) {
-            $matchesFound = [regex]::Matches($contents, "(?ms)^(?:static )?(?:BOOLEAN|ULONG|VOID|FWP_ACTION_TYPE|LONG64) $name \([^\r\n]*\r?\n.*?^\}(?=\r?$)")
+            $matchesFound = [regex]::Matches($contents, "(?ms)^(?:static )?(?:BOOLEAN|ULONG|VOID|FWP_ACTION_TYPE|LONG64|PR_LIST) (?:NTAPI )?$name \([^\r\n]*\r?\n.*?^\}(?=\r?$)")
             if ($matchesFound.Count -ne 1) { throw "Cannot isolate $name from $source." }
             $matchesFound.Value
         }

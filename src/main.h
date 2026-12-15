@@ -270,6 +270,8 @@ typedef struct _ITEM_LOG
 	LONG64 timestamp;
 	UINT64 filter_id;
 	LONG64 event_sequence; // assigned before dispatch, independent of wall clock changes
+	FILETIME event_time; // original WFP time, before conversion to whole seconds
+	FILETIME received_time;
 	BOOLEAN is_default_block;
 
 	ULONG app_hash;
@@ -322,6 +324,7 @@ typedef struct _ITEM_APP
 	volatile BOOLEAN is_autorulechecked;
 	R_QUEUED_LOCK decision_lock; // log workers only, never held by the UI thread
 	LONG64 permit_sequence;
+	FILETIME permit_time;
 	LONG64 auto_block_owner; // generated mute, recalculated from rules on restart
 	ULONG product_restore; // previous component for a muted/protected row, never authorizes on its own
 	LONG64 auto_owner; // stable ID of the legacy Auto-rule that made this decision
