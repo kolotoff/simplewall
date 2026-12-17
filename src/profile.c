@@ -2006,6 +2006,20 @@ static VOID _app_profile_reportinternalerror (
 		_r_log (LOG_LEVEL_ERROR, NULL, L"_app_profile_load_internal", NULL, status);
 }
 
+// Read the entire profile before deciding whether the last committed policy
+// can remain until the startup transaction. A WFP error must never cause a
+// saved deny to be skipped by the XML reader.
+static BOOLEAN _app_profile_resume_store (
+	_In_ NTSTATUS status
+)
+{
+	if (NT_SUCCESS (status) && (_app_product_getmask () & PRODUCT_STORE_RESTART) &&
+		_app_product_familyallowed (TRUE))
+		return TRUE;
+
+	return _wfp_clearfamilyfilters ();
+}
+
 NTSTATUS _app_profile_load (
 	_In_opt_ HWND hwnd,
 	_In_opt_ PR_STRING path_custom
@@ -2034,6 +2048,8 @@ NTSTATUS _app_profile_load (
 			if (NT_SUCCESS (backup_status))
 				backup_status = _app_db_openfromfile (&db_info, profile_info.profile_path_backup, XML_TYPE_PROFILE);
 
+			db_info.is_backup_recovery = NT_SUCCESS (backup_status);
+
 			if (NT_SUCCESS (backup_status) || _app_profile_ismissing (status))
 				status = backup_status;
 		}
@@ -2050,13 +2066,15 @@ NTSTATUS _app_profile_load (
 
 	is_update = NT_SUCCESS (status) || needs_defaults;
 
-	if (is_update && !_wfp_clearfamilyfilters ())
+	// On the first normal load, leave the last committed Store policy in
+	// place until the replacement transaction. Imports and reloads revoke it.
+	if (is_update && !needs_defaults && !_wfp_clearfamilyfilters ())
 	{
 		status = STATUS_UNSUCCESSFUL;
 		is_update = FALSE;
 	}
 
-	if (is_update && (path_custom || !hwnd || !has_profile) && !_wfp_clearproductfilters ())
+	if (is_update && (path_custom || !has_profile) && !_wfp_clearproductfilters ())
 	{
 		status = STATUS_UNSUCCESSFUL;
 		is_update = FALSE;
@@ -2075,6 +2093,9 @@ NTSTATUS _app_profile_load (
 		internal_status = _app_profile_load_defaults ();
 
 		if (hwnd && !path_custom && has_profile && !_wfp_rebindproductfilters ())
+			status = STATUS_UNSUCCESSFUL;
+
+		if (needs_defaults && has_profile && !_app_profile_resume_store (status))
 			status = STATUS_UNSUCCESSFUL;
 
 		// The command-line installer exits immediately, so it cannot expire allowances.
@@ -2321,7 +2342,7 @@ BOOLEAN _app_autorules_havepublisherrules ()
 }
 
 _Ret_maybenull_
-PITEM_AUTORULE _app_autorules_add (
+PITEM_AUTORULE _app_autorules_load (
 	_In_opt_ PR_STRING publisher,
 	_In_opt_ PR_STRING path_pattern,
 	_In_ BOOLEAN is_allow
@@ -2332,9 +2353,6 @@ PITEM_AUTORULE _app_autorules_add (
 	NTSTATUS status;
 
 	if (_r_obj_isstringempty (publisher) && _r_obj_isstringempty (path_pattern))
-		return NULL;
-
-	if (!is_allow && !_wfp_clearfamilyfilters ())
 		return NULL;
 
 	// a rule is either a publisher rule or a path rule, never both
@@ -2405,6 +2423,26 @@ PITEM_AUTORULE _app_autorules_add (
 	_app_autorules_resetchecked ();
 
 	return ptr_rule;
+}
+
+// Do not let a queued full apply restore the old grant between revocation
+// and publication of a new publisher or path deny.
+_Ret_maybenull_
+static PITEM_AUTORULE _app_autorules_add (
+	_In_opt_ PR_STRING publisher,
+	_In_opt_ PR_STRING path_pattern,
+	_In_ BOOLEAN is_allow
+)
+{
+	PITEM_AUTORULE rule = NULL;
+
+	_r_queuedlock_acquireexclusive (&lock_transaction);
+
+	if (is_allow || _wfp_clearfamilyfilters_locked ())
+		rule = _app_autorules_load (publisher, path_pattern, is_allow);
+
+	_r_queuedlock_releaseexclusive (&lock_transaction);
+	return rule;
 }
 
 BOOLEAN _app_autorules_remove (
@@ -2725,24 +2763,30 @@ BOOLEAN _app_product_setmask (
 
 	*is_applied = FALSE;
 
-	if ((mask & ~(PRODUCT_ALL | PRODUCT_STORE_FAMILY)) ||
-		((mask & PRODUCT_STORE_FAMILY) && (mask & PRODUCT_STORE_GROUPS) != PRODUCT_STORE_GROUPS))
+	if (!_app_product_validmask (mask))
 		return FALSE;
 
-	if ((previous & PRODUCT_STORE_FAMILY) && !(mask & PRODUCT_STORE_FAMILY) && !_wfp_clearfamilyfilters ())
+	if ((previous & ~mask & PRODUCT_ALL) && !_app_product_revoke (hwnd, previous & ~mask & PRODUCT_ALL, 0))
 		return FALSE;
 
-	if ((previous & ~mask) && !_app_product_revoke (hwnd, previous & ~mask, 0))
-		return FALSE;
-
-	// Save just the selection, never an unconditional per-path permit. On a
-	// failed write restore the previous policy and rediscover its members.
+	// Both family writers take lock_profile before lock_transaction. Keep
+	// revocation and save together so neither can use a superseded selection
+	// or observe an opt-in that is rolled back after a failed write.
 	_r_queuedlock_acquireexclusive (&lock_profile);
-	_app_product_loadmask (mask);
-	status = _app_profile_write (FALSE, &backup_status);
 
-	if (!NT_SUCCESS (status))
-		_app_product_loadmask (previous);
+	if ((previous & PRODUCT_STORE_FAMILY) && ((previous ^ mask) & (PRODUCT_STORE_FAMILY | PRODUCT_STORE_RESTART)) &&
+		!_wfp_clearfamilyfilters ())
+	{
+		status = STATUS_UNSUCCESSFUL;
+	}
+	else
+	{
+		_app_product_loadmask (mask);
+		status = _app_profile_write (FALSE, &backup_status);
+
+		if (!NT_SUCCESS (status))
+			_app_product_loadmask (previous);
+	}
 
 	_r_queuedlock_releaseexclusive (&lock_profile);
 

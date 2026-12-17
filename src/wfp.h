@@ -165,6 +165,7 @@ _Success_ (return == ERROR_SUCCESS)
 ULONG _wfp_dumpfilters (
 	_In_ HANDLE engine_handle,
 	_In_ LPCGUID provider_id,
+	_In_ BOOLEAN family_only,
 	_Outptr_ PR_ARRAY_PTR out_buffer
 );
 

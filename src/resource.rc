@@ -256,27 +256,28 @@ BEGIN
 	PUSHBUTTON		"", IDC_NEXT_BTN, 286, 170, 26, 15, WS_TABSTOP | WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | BS_ICON
 END
 
-IDD_PRODUCT_PERMISSIONS DIALOGEX 0, 0, 310, 255
+IDD_PRODUCT_PERMISSIONS DIALOGEX 0, 0, 310, 283
 STYLE WS_POPUP | WS_SYSMENU | WS_CAPTION | DS_SHELLFONT | DS_MODALFRAME
 FONT 8, "Ms Shell Dlg"
 BEGIN
 	LTEXT			"", IDC_PRODUCT_SCOPE, 10, 9, 290, 28
 
-	GROUPBOX		"", IDC_PRODUCT_CODEX, 8, 39, 294, 105, WS_GROUP
+	GROUPBOX		"", IDC_PRODUCT_CODEX, 8, 39, 294, 133, WS_GROUP
 	AUTOCHECKBOX	"", IDC_PRODUCT_DESKTOP, 18, 51, 274, 14, WS_TABSTOP
 	AUTOCHECKBOX	"", IDC_PRODUCT_CLI, 18, 66, 274, 14, WS_TABSTOP
 	AUTOCHECKBOX	"", IDC_PRODUCT_DAEMON, 18, 81, 274, 14, WS_TABSTOP
 	AUTOCHECKBOX	"", IDC_PRODUCT_HELPERS, 18, 96, 274, 14, WS_TABSTOP
 	AUTOCHECKBOX	"", IDC_PRODUCT_STORE_FAMILY, 18, 111, 274, 28, WS_TABSTOP | BS_MULTILINE
+	AUTOCHECKBOX	"", IDC_PRODUCT_STORE_RESTART, 28, 139, 264, 28, WS_TABSTOP | BS_MULTILINE
 
-	GROUPBOX		"", IDC_PRODUCT_VISUALSTUDIO, 8, 149, 294, 46, WS_GROUP
-	AUTOCHECKBOX	"", IDC_PRODUCT_VS, 18, 161, 274, 14, WS_TABSTOP
-	AUTOCHECKBOX	"", IDC_PRODUCT_VS_UPDATER, 18, 176, 274, 14, WS_TABSTOP
+	GROUPBOX		"", IDC_PRODUCT_VISUALSTUDIO, 8, 177, 294, 46, WS_GROUP
+	AUTOCHECKBOX	"", IDC_PRODUCT_VS, 18, 189, 274, 14, WS_TABSTOP
+	AUTOCHECKBOX	"", IDC_PRODUCT_VS_UPDATER, 18, 204, 274, 14, WS_TABSTOP
 
-	LTEXT			"", IDC_PRODUCT_REVOKE, 10, 202, 290, 26
+	LTEXT			"", IDC_PRODUCT_REVOKE, 10, 230, 290, 26
 
-	DEFPUSHBUTTON	"", IDOK, 178, 231, 60, 16, WS_TABSTOP
-	PUSHBUTTON		"", IDCANCEL, 242, 231, 60, 16, WS_TABSTOP
+	DEFPUSHBUTTON	"", IDOK, 178, 259, 60, 16, WS_TABSTOP
+	PUSHBUTTON		"", IDCANCEL, 242, 259, 60, 16, WS_TABSTOP
 END
 
 IDD_EDITOR DIALOGEX 0, 0, 292, 224
@@ -902,6 +903,8 @@ BEGIN
 	IDS_PRODUCT_ALLOW "Allow this product and future updates..."
 	IDS_PRODUCT_SCOPE "While simplewall runs, allow outbound connections for selected signed components and future updates. Store family access is a separate, broader permission."
 	IDS_PRODUCT_STORE_FAMILY "Trust all Codex Store family processes before file checks, including future updates. Keep blocked desktop mDNS traffic silent."
+	IDS_PRODUCT_STORE_RESTART "Keep Store access and exclusions while simplewall is closed, until Windows restarts. Requires permanent filters."
+	IDS_POLICY_WRITER_ERROR "Cannot take control of the firewall policy. If another copy of simplewall is running, close it and try again."
 	IDS_PRODUCT_STORE_INACTIVE "Store family access is selected but inactive. Check filter status, Windows support, block rules and timers. Individual file checks still apply."
 	IDS_PRODUCT_CODEX "OpenAI Codex"
 	IDS_PRODUCT_DESKTOP "Desktop app"

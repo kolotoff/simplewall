@@ -8,9 +8,13 @@
 // while the caller is changing a generated entry to a manual decision.
 static HANDLE product_engine = NULL;
 static PR_LIST product_apps = NULL;
-// This session owns the entire family policy, including its exclusions.
-// Retiring a versioned executable must not retire the next version's grant.
+// The family permission and all its exclusions share one lifetime. They
+// either belong to a dynamic session or are static on the main engine.
 static HANDLE family_engine = NULL;
+static PR_ARRAY family_static_guids = NULL;
+static BOOLEAN family_initialized = FALSE;
+static BOOLEAN family_cleanup_pending = FALSE;
+static const GUID family_tag = {0xbfdf7ec3, 0x7d26, 0x4443, {0xa8, 0x5c, 0x99, 0xba, 0x27, 0x35, 0x6a, 0x02}};
 static volatile LONG family_active = FALSE;
 
 // there is russian documentation on how WFP works:
@@ -228,22 +232,57 @@ BOOLEAN _wfp_isfamilyactive ()
 	return !!_InterlockedCompareExchange (&family_active, 0, 0);
 }
 
+static BOOLEAN _wfp_keepfamilyfilters ()
+{
+	return !config.is_filterstemporary && (_app_product_getmask () & PRODUCT_STORE_RESTART);
+}
+
 BOOLEAN _wfp_clearfamilyfilters_locked ()
 {
+	PR_ARRAY current = NULL;
+	BOOLEAN refresh_keys = !family_initialized || family_static_guids || family_cleanup_pending || _wfp_keepfamilyfilters ();
 	ULONG status;
 
-	if (!family_engine)
-		return TRUE;
+	// If any step fails, the next scan (even with consent turned off) or
+	// exit must retry before treating these keys as a valid restart policy.
+	family_cleanup_pending = TRUE;
 
-	status = FwpmEngineClose0 (family_engine);
-
-	if (status != ERROR_SUCCESS)
+	// A previous instance or a command-line refresh may have installed
+	// different keys. Deleting only the cached keys can miss a replacement.
+	if (refresh_keys)
 	{
-		_r_log (LOG_LEVEL_ERROR, NULL, L"FwpmEngineClose0", PRODUCT_CODEX_FAMILY, status);
-		return FALSE;
+		status = _wfp_dumpfilters (_wfp_getenginehandle (), &GUID_WfpProvider, TRUE, &current);
+
+		if (status != ERROR_SUCCESS && status != ERROR_NOT_FOUND)
+			return FALSE;
+
+		_r_obj_clearreference ((PVOID_PTR)&family_static_guids);
+		family_static_guids = current;
+		family_initialized = TRUE;
 	}
 
-	family_engine = NULL;
+	if (family_static_guids)
+	{
+		if (!_wfp_destroyfilters_array (_wfp_getenginehandle (), family_static_guids, DBG_ARG, TRUE))
+			return FALSE;
+
+		_r_obj_clearreference ((PVOID_PTR)&family_static_guids);
+	}
+
+	if (family_engine)
+	{
+		status = FwpmEngineClose0 (family_engine);
+
+		if (status != ERROR_SUCCESS)
+		{
+			_r_log (LOG_LEVEL_ERROR, NULL, L"FwpmEngineClose0", PRODUCT_CODEX_FAMILY, status);
+			return FALSE;
+		}
+
+		family_engine = NULL;
+	}
+
+	family_cleanup_pending = FALSE;
 
 	// Re-evaluate after a manual or rule edit without waiting for the
 	// periodic scan. A failed installation never queues its own retry.
@@ -269,12 +308,15 @@ BOOLEAN _wfp_clearfamilyfilters ()
 	return success;
 }
 
-static BOOLEAN _wfp_closeproductengine ()
+static BOOLEAN _wfp_closeproductengine (
+	_In_ BOOLEAN is_exit
+)
 {
 	PITEM_APP app;
 	ULONG status;
+	BOOLEAN retain = is_exit && family_active && family_static_guids && !family_cleanup_pending && _wfp_keepfamilyfilters ();
 
-	if (!_wfp_clearfamilyfilters_locked ())
+	if (!retain && !_wfp_clearfamilyfilters_locked ())
 		return FALSE;
 
 	if (!product_engine)
@@ -307,7 +349,7 @@ BOOLEAN _wfp_clearproductfilters ()
 	BOOLEAN is_success;
 
 	_r_queuedlock_acquireexclusive (&lock_transaction);
-	is_success = _wfp_closeproductengine ();
+	is_success = _wfp_closeproductengine (FALSE);
 	_r_queuedlock_releaseexclusive (&lock_transaction);
 
 	return is_success;
@@ -663,6 +705,7 @@ FORCEINLINE static LPCWSTR _wfp_filtertypetostring (
 		case DATA_APP_PICO:
 		case DATA_APP_SERVICE:
 		case DATA_APP_UWP:
+		case DATA_FILTER_STORE_FAMILY:
 		{
 			return L"App";
 		}
@@ -692,6 +735,28 @@ FORCEINLINE static LPCWSTR _wfp_filtertypetostring (
 		{
 			return NULL;
 		}
+	}
+}
+
+static VOID _wfp_setfilterlifetime (
+	_Inout_ FWPM_FILTER0 *filter,
+	_In_ HANDLE engine_handle,
+	_In_ ENUM_TYPE_DATA type
+)
+{
+	// Static Store filters survive a process restart but expire when BFE
+	// stops. Tag both permits and exclusions for subsequent revocation.
+	if (engine_handle == product_engine || engine_handle == family_engine)
+		return;
+
+	if (type == DATA_FILTER_STORE_FAMILY)
+	{
+		filter->providerData.data = (PBYTE)&family_tag;
+		filter->providerData.size = sizeof (family_tag);
+	}
+	else if (!config.is_filterstemporary)
+	{
+		filter->flags |= FWPM_FILTER_FLAG_PERSISTENT;
 	}
 }
 
@@ -741,8 +806,7 @@ ULONG _wfp_createfilter (
 	// set filter flags
 	if ((flags & FWPM_FILTER_FLAG_BOOTTIME) == 0)
 	{
-		if (!config.is_filterstemporary && engine_handle != product_engine && engine_handle != family_engine)
-			filter.flags |= FWPM_FILTER_FLAG_PERSISTENT;
+		_wfp_setfilterlifetime (&filter, engine_handle, type);
 
 		// filter is indexed to help enable faster lookup during classification (win8+)
 		if (_r_sys_isosversiongreaterorequal (WINDOWS_8))
@@ -947,6 +1011,7 @@ static BOOLEAN _wfp_hasfamilyfield (
 // Give it a higher-weight, family-scoped exception to the new permit. User
 // rules still run first, including endpoint-specific allows and blocks.
 static BOOLEAN _wfp_addfamilypair (
+	_In_ HANDLE engine_handle,
 	_In_ FWP_BYTE_BLOB *descriptor,
 	_In_opt_ FWP_BYTE_BLOB *excluded,
 	_Inout_ PR_ARRAY guids
@@ -971,7 +1036,7 @@ static BOOLEAN _wfp_addfamilypair (
 
 	for (ULONG i = 0; i < RTL_NUMBER_OF (layers); i++)
 	{
-		if (_wfp_createfilter (family_engine, DATA_APP_UWP, PRODUCT_CODEX_FAMILY, conditions, count,
+		if (_wfp_createfilter (engine_handle, DATA_FILTER_STORE_FAMILY, PRODUCT_CODEX_FAMILY, conditions, count,
 			layers[i], NULL, excluded ? FWW_RULE_SYSTEM : FWW_APP,
 			excluded ? FWP_ACTION_BLOCK : FWP_ACTION_PERMIT, 0, guids) != ERROR_SUCCESS)
 			return FALSE;
@@ -981,6 +1046,7 @@ static BOOLEAN _wfp_addfamilypair (
 }
 
 static BOOLEAN _wfp_buildfamilyfilters (
+	_In_ HANDLE engine_handle,
 	_In_ PR_LIST exclusions,
 	_Inout_ PR_ARRAY guids
 )
@@ -994,11 +1060,11 @@ static BOOLEAN _wfp_buildfamilyfilters (
 
 	for (ULONG_PTR i = 0; i < _r_obj_getlistsize (exclusions); i++)
 	{
-		if (!_wfp_addfamilypair (&descriptor, _r_obj_getlistitem (exclusions, i), guids))
+		if (!_wfp_addfamilypair (engine_handle, &descriptor, _r_obj_getlistitem (exclusions, i), guids))
 			goto CleanupExit;
 	}
 
-	success = _wfp_addfamilypair (&descriptor, NULL, guids);
+	success = _wfp_addfamilypair (engine_handle, &descriptor, NULL, guids);
 
 CleanupExit:
 
@@ -1009,7 +1075,8 @@ CleanupExit:
 // Keep policy checks and path resolution outside the BFE transaction. An
 // unresolved exclusion must never become an unqualified family permission.
 static BOOLEAN _wfp_familyexclusions (
-	_Inout_ PR_LIST exclusions
+	_Inout_ PR_LIST exclusions,
+	_In_ BOOLEAN rebuilding
 )
 {
 	PITEM_APP app;
@@ -1018,7 +1085,9 @@ static BOOLEAN _wfp_familyexclusions (
 	BOOLEAN success = TRUE;
 	PR_LIST apps;
 
-	if (!_app_product_familyallowed ())
+	if (!_app_product_familyallowed (rebuilding) ||
+		!_wfp_hasfamilyfield (_wfp_getenginehandle (), &FWPM_LAYER_ALE_AUTH_CONNECT_V4) ||
+		!_wfp_hasfamilyfield (_wfp_getenginehandle (), &FWPM_LAYER_ALE_AUTH_CONNECT_V6))
 		return FALSE;
 
 	apps = _r_obj_createlist (16, &_r_obj_dereference);
@@ -1058,60 +1127,88 @@ static BOOLEAN _wfp_familyexclusions (
 	return success;
 }
 
+static VOID _wfp_freefamilyexclusions (
+	_In_ PR_LIST exclusions
+)
+{
+	FWP_BYTE_BLOB *id;
+
+	for (ULONG_PTR i = 0; i < _r_obj_getlistsize (exclusions); i++)
+	{
+		id = _r_obj_getlistitem (exclusions, i);
+		ByteBlobFree ((PVOID_PTR)&id);
+	}
+
+	_r_obj_dereference (exclusions);
+}
+
 // The UI calls this after full application or a selection change. Store
 // registration changes do not replace an already installed family policy.
 VOID _wfp_syncfamilyfilters ()
 {
 	FWPM_SESSION0 session = {0};
+	HANDLE engine_handle;
 	PR_LIST exclusions;
 	PR_ARRAY guids;
-	FWP_BYTE_BLOB *id;
 	ULONG status;
 
-	if (!(_app_product_getmask () & PRODUCT_STORE_FAMILY))
-		return;
-
+	_r_queuedlock_acquireshared (&lock_profile);
 	_r_queuedlock_acquireexclusive (&lock_transaction);
 
-	if (family_engine || _InterlockedCompareExchange (&wfp_pending, 0, 0) || !_wfp_isfiltersinstalled ())
+	if (_InterlockedCompareExchange (&wfp_pending, 0, 0))
 		goto CleanupExit;
 
-	if (!_wfp_hasfamilyfield (_wfp_getenginehandle (), &FWPM_LAYER_ALE_AUTH_CONNECT_V4) ||
-		!_wfp_hasfamilyfield (_wfp_getenginehandle (), &FWPM_LAYER_ALE_AUTH_CONNECT_V6))
+	if (family_cleanup_pending && !_wfp_clearfamilyfilters_locked ())
+		goto CleanupExit;
+
+	if (!(_app_product_getmask () & PRODUCT_STORE_FAMILY) || !family_initialized ||
+		family_engine || family_static_guids || !_wfp_isfiltersinstalled ())
 		goto CleanupExit;
 
 	exclusions = _r_obj_createlist (4, NULL);
 	guids = _r_obj_createarray (sizeof (GUID), 4, NULL);
 
-	if (!_wfp_familyexclusions (exclusions))
+	if (!_wfp_familyexclusions (exclusions, FALSE))
 		goto FreeLists;
 
-	session.displayData.name = _r_app_getname ();
-	session.flags = FWPM_SESSION_FLAG_DYNAMIC;
-	session.txnWaitTimeoutInMSec = TRANSACTION_TIMEOUT;
-	status = FwpmEngineOpen0 (NULL, RPC_C_AUTHN_DEFAULT, NULL, &session, &family_engine);
-
-	if (status != ERROR_SUCCESS)
+	if (_wfp_keepfamilyfilters ())
 	{
-		family_engine = NULL;
-		_r_log (LOG_LEVEL_ERROR, NULL, L"FwpmEngineOpen0", PRODUCT_CODEX_FAMILY, status);
-		goto FreeLists;
+		engine_handle = _wfp_getenginehandle ();
+	}
+	else
+	{
+		session.displayData.name = _r_app_getname ();
+		session.flags = FWPM_SESSION_FLAG_DYNAMIC;
+		session.txnWaitTimeoutInMSec = TRANSACTION_TIMEOUT;
+		status = FwpmEngineOpen0 (NULL, RPC_C_AUTHN_DEFAULT, NULL, &session, &family_engine);
+
+		if (status != ERROR_SUCCESS)
+		{
+			family_engine = NULL;
+			_r_log (LOG_LEVEL_ERROR, NULL, L"FwpmEngineOpen0", PRODUCT_CODEX_FAMILY, status);
+			goto FreeLists;
+		}
+
+		engine_handle = family_engine;
 	}
 
-	if (!_wfp_transact_start (family_engine, DBG_ARG))
+	if (!_wfp_transact_start (engine_handle, DBG_ARG))
 		goto CloseSession;
 
-	if (!_wfp_buildfamilyfilters (exclusions, guids))
+	if (!_wfp_buildfamilyfilters (engine_handle, exclusions, guids))
 	{
-		FwpmTransactionAbort0 (family_engine);
+		FwpmTransactionAbort0 (engine_handle);
 		goto CloseSession;
 	}
 
-	if (!_wfp_transact_commit (family_engine, DBG_ARG))
+	if (!_wfp_transact_commit (engine_handle, DBG_ARG))
 		goto CloseSession;
+
+	if (!family_engine)
+		family_static_guids = _r_obj_reference (guids);
 
 	_InterlockedExchange (&family_active, TRUE);
-	_wfp_securefilterarray (family_engine, guids, TRUE, DBG_ARG);
+	_wfp_securefilterarray (engine_handle, guids, TRUE, DBG_ARG);
 	goto FreeLists;
 
 CloseSession:
@@ -1120,18 +1217,13 @@ CloseSession:
 
 FreeLists:
 
-	for (ULONG_PTR i = 0; i < _r_obj_getlistsize (exclusions); i++)
-	{
-		id = _r_obj_getlistitem (exclusions, i);
-		ByteBlobFree ((PVOID_PTR)&id);
-	}
-
 	_r_obj_dereference (guids);
-	_r_obj_dereference (exclusions);
+	_wfp_freefamilyexclusions (exclusions);
 
 CleanupExit:
 
 	_r_queuedlock_releaseexclusive (&lock_transaction);
+	_r_queuedlock_releaseshared (&lock_profile);
 }
 
 static ULONG _wfp_createrulefilter (
@@ -1965,6 +2057,41 @@ typedef struct _WFP_FILTER_UPDATE
 	BOOLEAN has_error;
 } WFP_FILTER_UPDATE, *PWFP_FILTER_UPDATE;
 
+// Called inside the full replacement transaction, after all rule builds.
+// Check the staged results, since the previous GUIDs do not describe them.
+static BOOLEAN _wfp_stagefamilyfilters (
+	_In_ HANDLE engine_handle,
+	_In_ PR_ARRAY updates,
+	_In_ PR_LIST exclusions,
+	_Inout_ PR_ARRAY guids
+)
+{
+	PWFP_FILTER_UPDATE update;
+	PITEM_RULE rule;
+
+	for (ULONG_PTR i = 0; i < _r_obj_getarraysize (updates); i++)
+	{
+		update = _r_obj_getarrayitem (updates, i);
+		rule = update->rule;
+
+		if (rule && rule->type == DATA_RULE_USER && rule->is_enabled && rule->action == FWP_ACTION_BLOCK &&
+			(update->has_error || _r_obj_isempty (update->guids)))
+			return TRUE;
+	}
+
+	if (!_wfp_buildfamilyfilters (engine_handle, exclusions, guids))
+	{
+		// Still allow the base firewall to start if a family filter failed.
+		// A partial pair must never become visible, even for one IP version.
+		if (!_wfp_deletefilterarray (engine_handle, guids, DBG_ARG))
+			return FALSE;
+
+		_r_obj_cleararray (guids);
+	}
+
+	return TRUE;
+}
+
 // A manual takeover or removal affecting associated rules commits in the
 // ordinary session first. Never send a dynamic GUID to that transaction.
 static BOOLEAN _wfp_retireproductfilters (
@@ -1978,7 +2105,7 @@ static BOOLEAN _wfp_retireproductfilters (
 		return TRUE;
 
 	// If individual revocation fails, revoke this session's grants together.
-	return _wfp_closeproductengine ();
+	return _wfp_closeproductengine (FALSE);
 }
 
 // On a refresh of the current profile, transfer live permits to the new
@@ -2059,19 +2186,21 @@ static BOOLEAN _wfp_replacefilters (
 	WFP_FILTER_UPDATE update;
 	PWFP_FILTER_UPDATE ptr_update;
 	PR_ARRAY updates, old_guids, old_callouts = NULL, global_guids = NULL, current_guids;
+	PR_ARRAY family_guids = NULL;
+	PR_LIST exclusions = NULL;
 	BOOLEAN is_success = FALSE;
 	FILETIME commit_time;
 	LONG64 commit_sequence;
 	ULONG status;
 
-	// A full provider dump must never try to delete another session's
-	// filters. Rule changes also invalidate the per-app exclusion list.
-	if ((is_full || rule_count) && !_wfp_clearfamilyfilters_locked ())
+	// Retire dynamic filters before the provider dump. Static filters are
+	// replaced together with the old rules, never in a separate transaction.
+	if ((is_full ? family_engine != NULL : rule_count != 0) && !_wfp_clearfamilyfilters_locked ())
 		return FALSE;
 
 	if (is_full)
 	{
-		status = _wfp_dumpfilters (engine_handle, &GUID_WfpProvider, &old_guids);
+		status = _wfp_dumpfilters (engine_handle, &GUID_WfpProvider, FALSE, &old_guids);
 
 		if (status != ERROR_SUCCESS && status != ERROR_NOT_FOUND)
 			return FALSE;
@@ -2093,6 +2222,14 @@ static BOOLEAN _wfp_replacefilters (
 		}
 
 		global_guids = _r_obj_createarray (sizeof (GUID), 0x10, NULL);
+
+		if (_wfp_keepfamilyfilters ())
+		{
+			exclusions = _r_obj_createlist (4, NULL);
+
+			if (_wfp_familyexclusions (exclusions, TRUE))
+				family_guids = _r_obj_createarray (sizeof (GUID), 4, NULL);
+		}
 	}
 	else
 	{
@@ -2185,6 +2322,9 @@ static BOOLEAN _wfp_replacefilters (
 	if (is_full && !_wfp_createglobalfilters (engine_handle, global_guids))
 		goto AbortTransaction;
 
+	if (family_guids && !_wfp_stagefamilyfilters (engine_handle, updates, exclusions, family_guids))
+		goto AbortTransaction;
+
 	if (!_wfp_transact_commit (engine_handle, DBG_ARG_VAR))
 		goto RestoreSecurity;
 
@@ -2199,6 +2339,18 @@ static BOOLEAN _wfp_replacefilters (
 
 	if (is_full)
 	{
+		_r_obj_clearreference ((PVOID_PTR)&family_static_guids);
+		family_initialized = TRUE;
+		family_cleanup_pending = FALSE;
+
+		if (!_r_obj_isempty (family_guids))
+			family_static_guids = _r_obj_reference (family_guids);
+
+		_InterlockedExchange (&family_active, family_static_guids != NULL);
+
+		if (family_static_guids)
+			_wfp_securefilterarray (engine_handle, family_static_guids, TRUE, DBG_ARG_VAR);
+
 		_r_obj_cleararray (filter_ids);
 		_r_obj_addarrayitems (filter_ids, global_guids->items, global_guids->count);
 		_wfp_securefilterarray (engine_handle, filter_ids, TRUE, DBG_ARG_VAR);
@@ -2303,6 +2455,12 @@ CleanupExit:
 	}
 
 	_r_obj_dereference (updates);
+
+	if (exclusions)
+		_wfp_freefamilyexclusions (exclusions);
+
+	if (family_guids)
+		_r_obj_dereference (family_guids);
 
 	if (old_guids)
 		_r_obj_dereference (old_guids);
@@ -2443,6 +2601,9 @@ static BOOLEAN _wfp_installfilters (
 	apps = _r_obj_createlist (0x10, &_r_obj_dereference);
 	rules = _r_obj_createlist (0x10, &_r_obj_dereference);
 
+	// The profile can be reloaded or a product selection saved while this
+	// worker is queued. Use one committed selection for the entire rebuild.
+	_r_queuedlock_acquireshared (&lock_profile);
 	_r_queuedlock_acquireexclusive (&lock_transaction);
 
 	_r_queuedlock_acquireshared (&lock_apps);
@@ -2474,8 +2635,13 @@ static BOOLEAN _wfp_installfilters (
 
 	// Keep live product permits throughout a normal refresh, including
 	// rollback. Changing the provider lifetime requires removing dependents.
-	is_success = (!is_changing_lifetime || _wfp_closeproductengine ()) &&
+	is_success = (!is_changing_lifetime || _wfp_closeproductengine (FALSE)) &&
 		_wfp_replacefilters (engine_handle, apps, rules, NULL, TRUE, is_changing_lifetime, DBG_ARG);
+
+	// A failed refresh must not leave the previous policy's family allow
+	// overriding a new block that couldn't be committed.
+	if (!is_success)
+		_wfp_clearfamilyfilters_locked ();
 
 	_app_setprovidersecurity (engine_handle, &GUID_WfpProvider, TRUE);
 	_app_setsublayersecurity (engine_handle, &GUID_WfpSublayer, TRUE);
@@ -2508,6 +2674,7 @@ static BOOLEAN _wfp_installfilters (
 	}
 
 	_r_queuedlock_releaseexclusive (&lock_transaction);
+	_r_queuedlock_releaseshared (&lock_profile);
 
 	_r_obj_dereference (rules);
 	_r_obj_dereference (apps);
@@ -2614,7 +2781,7 @@ BOOLEAN _wfp_updatecheckeditems (
 			}
 		}
 
-		return _wfp_closeproductengine ();
+		return _wfp_closeproductengine (FALSE);
 	}
 
 	config.is_filterstemporary = !(flags & FWPM_PROVIDER_FLAG_PERSISTENT);
@@ -2742,6 +2909,7 @@ _Success_ (return == ERROR_SUCCESS)
 ULONG _wfp_dumpfilters (
 	_In_ HANDLE engine_handle,
 	_In_ LPCGUID provider_id,
+	_In_ BOOLEAN family_only,
 	_Outptr_ PR_ARRAY_PTR out_buffer
 )
 {
@@ -2788,6 +2956,11 @@ ULONG _wfp_dumpfilters (
 		if (!filter || !filter->providerKey)
 			continue;
 
+		if (family_only && (filter->providerData.size != sizeof (family_tag) || !filter->providerData.data ||
+			memcmp (filter->providerData.data, &family_tag, sizeof (family_tag)) != 0 ||
+			!IsEqualGUID (&filter->subLayerKey, &GUID_WfpSublayer)))
+			continue;
+
 		if (IsEqualGUID (filter->providerKey, provider_id) && !_wfp_isproductkey (&filter->filterKey))
 			_r_obj_addarrayitem (guids, &filter->filterKey, NULL);
 	}
@@ -2829,10 +3002,10 @@ static BOOLEAN _wfp_removeallfilters (
 	_r_queuedlock_acquireexclusive (&lock_transaction);
 
 	// Release dynamic references before enumerating or deleting policy objects.
-	if (!_wfp_closeproductengine ())
+	if (!_wfp_closeproductengine (FALSE))
 		goto CleanupExit;
 
-	status = _wfp_dumpfilters (engine_handle, &GUID_WfpProvider, &filters);
+	status = _wfp_dumpfilters (engine_handle, &GUID_WfpProvider, FALSE, &filters);
 
 	if (status != ERROR_SUCCESS && status != ERROR_NOT_FOUND)
 		goto CleanupExit;
@@ -2912,7 +3085,9 @@ BOOLEAN _wfp_uninitialize (
 	}
 	else
 	{
-		is_success = _wfp_clearproductfilters ();
+		_r_queuedlock_acquireexclusive (&lock_transaction);
+		is_success = _wfp_closeproductengine (TRUE);
+		_r_queuedlock_releaseexclusive (&lock_transaction);
 	}
 
 	if (config.is_neteventset)

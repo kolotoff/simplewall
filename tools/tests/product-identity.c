@@ -333,7 +333,7 @@ static VOID check_resources (
 	if (!module)
 		return;
 
-	for (UINT id = IDS_PRODUCT_PERMISSIONS; id <= IDS_PRODUCT_STORE_INACTIVE; id++)
+	for (UINT id = IDS_PRODUCT_PERMISSIONS; id <= IDS_POLICY_WRITER_ERROR; id++)
 		EXPECT (LoadStringW (module, id, buffer, RTL_NUMBER_OF (buffer)) > 0, L"English resource");
 
 	menu = LoadMenuW (module, MAKEINTRESOURCE (IDM_MAIN));
@@ -355,6 +355,7 @@ static VOID check_resources (
 			EXPECT (GetDlgItem (dialog, id) != NULL, L"Product dialog control");
 
 		EXPECT (GetDlgItem (dialog, IDC_PRODUCT_STORE_FAMILY) != NULL, L"Separate Store permission");
+		EXPECT (GetDlgItem (dialog, IDC_PRODUCT_STORE_RESTART) != NULL, L"Separate restart permission");
 
 		EXPECT (GetDlgItem (dialog, IDOK) && GetDlgItem (dialog, IDCANCEL), L"Save and close controls");
 
@@ -402,6 +403,8 @@ int wmain (int argc, wchar_t **argv)
 	check_filters (fixture);
 	check_family_filters ();
 	check_family_session ();
+	check_family_restart ();
+	check_policy_writer ();
 	check_rebind (fixture);
 	paths = _app_product_discover (PRODUCT_ALL, FALSE);
 	check_installed (paths, argv[3]);

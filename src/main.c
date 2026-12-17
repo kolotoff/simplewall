@@ -3689,6 +3689,44 @@ INT_PTR CALLBACK DlgProc (
 	return FALSE;
 }
 
+// The SDK dispatches -install before its single-instance check. Only one
+// process may publish policy for this machine-wide WFP provider. In
+// particular, an installer must not read an old profile and commit it after
+// the GUI has revoked Store access. Leave help and removal available.
+_Ret_maybenull_
+static HANDLE _app_acquirepolicywriter (
+	_In_ BOOLEAN is_installer,
+	_In_ BOOLEAN is_silent
+)
+{
+	HANDLE mutex;
+	ULONG status;
+
+	mutex = CreateMutexW (NULL, FALSE, L"Global\\simplewall-policy-{B0D553E2-C6A0-4A9A-AEB8-C752483ED62F}");
+
+	if (mutex)
+	{
+		status = WaitForSingleObject (mutex, is_installer ? 0 : TRANSACTION_TIMEOUT);
+
+		if (status == WAIT_OBJECT_0 || status == WAIT_ABANDONED)
+			return mutex;
+
+		status = status == WAIT_TIMEOUT ? ERROR_BUSY : GetLastError ();
+		NtClose (mutex);
+	}
+	else
+	{
+		status = GetLastError ();
+	}
+
+	_r_log (LOG_LEVEL_ERROR, NULL, TEXT (__FUNCTION__), NULL, status);
+
+	if (!is_silent)
+		_r_show_errormessage (NULL, _r_locale_getstring (IDS_POLICY_WRITER_ERROR), NULL, status, ET_WINDOWS);
+
+	return NULL;
+}
+
 BOOLEAN NTAPI _app_parseargs (
 	_In_ R_CMDLINE_INFO_CLASS info_class
 )
@@ -3718,8 +3756,15 @@ BOOLEAN NTAPI _app_parseargs (
 
 		case CmdlineInstall:
 		{
-			if (_r_sys_getopt (_r_sys_getcommandline (), L"silent", NULL) || _app_installmessage (NULL, TRUE, &is_change_windows_firewall))
+			BOOLEAN is_silent = _r_sys_getopt (_r_sys_getcommandline (), L"silent", NULL);
+
+			if (is_silent || _app_installmessage (NULL, TRUE, &is_change_windows_firewall))
 			{
+				HANDLE writer = _app_acquirepolicywriter (TRUE, is_silent);
+
+				if (!writer)
+					return TRUE;
+
 				if (_r_sys_getopt (_r_sys_getcommandline (), L"temp", NULL))
 					config.is_filterstemporary = TRUE;
 
@@ -3728,9 +3773,13 @@ BOOLEAN NTAPI _app_parseargs (
 				{
 					if (_wfp_enablefilters (NULL, hengine) && is_change_windows_firewall)
 						_wfp_firewallenable (FALSE);
-
-					_wfp_uninitialize (hengine, FALSE);
 				}
+
+				// A failed profile load may leave inherited Store filters
+				// pending removal. The CLI has no periodic scan to retry it.
+				_wfp_uninitialize (hengine, FALSE);
+				ReleaseMutex (writer);
+				NtClose (writer);
 			}
 
 			return TRUE;
@@ -3761,14 +3810,22 @@ INT APIENTRY wWinMain (
 )
 {
 	HWND hwnd;
+	HANDLE writer;
+	INT result;
 
 	if (!_r_app_initialize (&_app_parseargs))
 		return ERROR_APP_INIT_FAILURE;
 
-	hwnd = _r_app_createwindow (hinst, MAKEINTRESOURCE (IDD_MAIN), MAKEINTRESOURCE (IDI_MAIN), &DlgProc);
+	writer = _app_acquirepolicywriter (FALSE, FALSE);
 
-	if (!hwnd)
+	if (!writer)
 		return ERROR_APP_INIT_FAILURE;
 
-	return _r_wnd_message_callback (hwnd, MAKEINTRESOURCE (IDA_MAIN));
+	hwnd = _r_app_createwindow (hinst, MAKEINTRESOURCE (IDD_MAIN), MAKEINTRESOURCE (IDI_MAIN), &DlgProc);
+	result = hwnd ? _r_wnd_message_callback (hwnd, MAKEINTRESOURCE (IDA_MAIN)) : ERROR_APP_INIT_FAILURE;
+
+	ReleaseMutex (writer);
+	NtClose (writer);
+
+	return result;
 }

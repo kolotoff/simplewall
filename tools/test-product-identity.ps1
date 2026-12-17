@@ -42,7 +42,7 @@ try {
     Set-Content -LiteralPath (Join-Path $out 'product-signature.inc') -Value $signature.Value
     # Compile the real policy and XML routines with a controlled permit lookup.
     $sources = @{
-        'product_policy.c' = '_app_product_getmask', '_app_product_loadmask', '_app_product_familyallowed', '_app_product_familyexcluded',
+        'product_policy.c' = '_app_product_getmask', '_app_product_validmask', '_app_product_loadmask', '_app_product_familyallowed', '_app_product_familyexcluded',
             '_app_recordmanual', '_app_auto_eligible_locked', '_app_auto_eligible',
             '_app_auto_covered', '_app_product_filestamp', '_app_product_iscurrent', '_app_product_blockowner',
             '_app_product_action', '_app_product_isgenerated', '_app_product_owned', '_app_product_retiredalert',
@@ -50,18 +50,23 @@ try {
         'notifications.c' = '_app_notify_getapp_id', '_app_notify_getnextapp_id', '_app_notify_dismiss',
             '_app_notify_ismdns', '_app_notify_quietmdns', '_app_notify_addobject', '_app_notify_reconcile'
         'log.c' = 'log_struct_to_f', '_app_log_flowdirection'
-        'db.c' = '_app_db_parse_products', '_app_db_save_products'
-        'profile.c' = '_app_autorules_clearblocks'
+        'db.c' = '_app_db_parse_products', '_app_db_save_products', '_app_db_parse_autorule'
+        'profile.c' = '_app_autorules_clearblocks', '_app_dereferenceautorule', '_app_autorules_resetchecked',
+            '_app_autorules_load', '_app_autorules_add', '_app_profile_resume_store'
     }
     $functions = foreach ($source in $sources.Keys) {
         $contents = Get-Content -LiteralPath (Join-Path $root "src/$source") -Raw
         foreach ($name in $sources[$source]) {
-            $matchesFound = [regex]::Matches($contents, "(?ms)^(?:static |FORCEINLINE )?(?:BOOLEAN|ULONG|VOID|FWP_ACTION_TYPE|FWP_DIRECTION|LONG64|PR_LIST) (?:NTAPI )?$name \([^\r\n]*\r?\n.*?^\}(?=\r?$)")
+            $matchesFound = [regex]::Matches($contents, "(?ms)^(?:static |FORCEINLINE )?(?:BOOLEAN|ULONG|VOID|FWP_ACTION_TYPE|FWP_DIRECTION|LONG64|PR_LIST|PITEM_AUTORULE) (?:NTAPI )?$name \([^\r\n]*\r?\n.*?^\}(?=\r?$)")
             if ($matchesFound.Count -ne 1) { throw "Cannot isolate $name from $source." }
             $matchesFound.Value
         }
     }
     Set-Content -LiteralPath (Join-Path $out 'product-policy.inc') -Value $functions
+    $main = Get-Content -LiteralPath (Join-Path $root 'src/main.c') -Raw
+    $writer = [regex]::Matches($main, '(?ms)^static HANDLE _app_acquirepolicywriter \(\r?\n.*?^\}(?=\r?$)')
+    if ($writer.Count -ne 1) { throw 'Could not isolate policy writer guard.' }
+    Set-Content -LiteralPath (Join-Path $out 'product-writer.inc') -Value $writer.Value
     $wfp = Get-Content -LiteralPath (Join-Path $root 'src/wfp.c') -Raw
     $builders = [regex]::Matches($wfp, '(?ms)^static ULONG _wfp_(?:createrulefilter|buildappfilters) \(\r?\n.*?^\}(?=\r?$)')
     if ($builders.Count -ne 2) { throw 'Could not isolate the filter builders.' }
@@ -69,8 +74,8 @@ try {
     $family = [regex]::Matches($wfp, '(?ms)^static BOOLEAN _wfp_(?:addfamilypair|buildfamilyfilters) \(\r?\n.*?^\}(?=\r?$)')
     if ($family.Count -ne 2) { throw 'Could not isolate package filter builders.' }
     Set-Content -LiteralPath (Join-Path $out 'product-family.inc') -Value $family.Value
-    $session = [regex]::Matches($wfp, '(?ms)^(?:static )?(?:BOOLEAN|VOID) _wfp_(?:clearfamilyfilters_locked|familyexclusions|syncfamilyfilters) \([^\r\n]*\r?\n.*?^\}(?=\r?$)')
-    if ($session.Count -ne 3) { throw 'Could not isolate package filter session.' }
+    $session = [regex]::Matches($wfp, '(?ms)^(?:static )?(?:BOOLEAN|VOID|ULONG) _wfp_(?:keepfamilyfilters|clearfamilyfilters_locked|clearfamilyfilters|closeproductengine|familyexclusions|freefamilyexclusions|syncfamilyfilters|stagefamilyfilters|setfilterlifetime|dumpfilters) \([^\r\n]*\r?\n.*?^\}(?=\r?$)|^typedef struct _WFP_FILTER_UPDATE\r?\n.*?^\} WFP_FILTER_UPDATE, \*PWFP_FILTER_UPDATE;|^static const GUID family_tag = [^\r\n]+')
+    if ($session.Count -ne 12) { throw 'Could not isolate package filter session.' }
     Set-Content -LiteralPath (Join-Path $out 'product-session.inc') -Value $session.Value
     $rebinding = [regex]::Matches($wfp, '(?ms)^(?:static )?BOOLEAN _wfp_(?:isproductkey|rebindproductfilters) \([^\r\n]*\r?\n.*?^\}(?=\r?$)')
     if ($rebinding.Count -ne 2) { throw 'Could not isolate product filter ownership.' }

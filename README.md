@@ -89,6 +89,8 @@ To remove all filters created by simplewall, start simplewall and press "Disable
 -uninstall - remove all installed filters.
 ~~~
 
+Only one process can install policy at a time. While the simplewall window or tray icon is active, use the GUI to apply changes. A concurrent `-install` exits without changing the filters.
+
 ### Rules editor:
 simplewall have two types of custom user rules rules:
 - **Global rules:** rule applied for all applications.

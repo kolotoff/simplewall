@@ -22,6 +22,7 @@ static const struct
 	{IDC_PRODUCT_DAEMON, IDS_PRODUCT_DAEMON, PRODUCT_DAEMON},
 	{IDC_PRODUCT_HELPERS, IDS_PRODUCT_HELPERS, PRODUCT_HELPERS},
 	{IDC_PRODUCT_STORE_FAMILY, IDS_PRODUCT_STORE_FAMILY, PRODUCT_STORE_FAMILY},
+	{IDC_PRODUCT_STORE_RESTART, IDS_PRODUCT_STORE_RESTART, PRODUCT_STORE_RESTART},
 	{IDC_PRODUCT_VS, IDS_PRODUCT_VS, PRODUCT_VS},
 	{IDC_PRODUCT_VS_UPDATER, IDS_PRODUCT_VS_UPDATER, PRODUCT_VS_UPDATER}
 };
@@ -37,6 +38,13 @@ static VOID _app_product_updatefamily (
 		_r_button_setcheck (hwnd, IDC_PRODUCT_STORE_FAMILY, FALSE);
 
 	_r_ctrl_enable (hwnd, IDC_PRODUCT_STORE_FAMILY, enabled);
+
+	enabled = _r_button_ischecked (hwnd, IDC_PRODUCT_STORE_FAMILY);
+
+	if (!enabled)
+		_r_button_setcheck (hwnd, IDC_PRODUCT_STORE_RESTART, FALSE);
+
+	_r_ctrl_enable (hwnd, IDC_PRODUCT_STORE_RESTART, enabled);
 }
 
 VOID _app_product_addmenu (
@@ -124,6 +132,7 @@ static INT_PTR CALLBACK ProductPermissionsProc (
 				case IDC_PRODUCT_DESKTOP:
 				case IDC_PRODUCT_CLI:
 				case IDC_PRODUCT_HELPERS:
+				case IDC_PRODUCT_STORE_FAMILY:
 				{
 					_app_product_updatefamily (hwnd);
 					return TRUE;

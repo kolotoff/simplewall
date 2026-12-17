@@ -20,6 +20,7 @@
 // Separate consent for the Windows package identity, never implied by
 // selecting all of the individually authenticated executable groups.
 #define PRODUCT_STORE_FAMILY 0x40u
+#define PRODUCT_STORE_RESTART 0x80u
 #define PRODUCT_STORE_GROUPS (PRODUCT_DESKTOP | PRODUCT_CLI | PRODUCT_HELPERS)
 #define PRODUCT_STORE_SELECTION (PRODUCT_STORE_GROUPS | PRODUCT_STORE_FAMILY)
 #define PRODUCT_CODEX_FAMILY L"OpenAI.Codex_2p2nqsd0c76g0"

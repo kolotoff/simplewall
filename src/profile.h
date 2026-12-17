@@ -292,7 +292,13 @@ VOID _app_product_stop ();
 
 ULONG _app_product_getmask ();
 
-BOOLEAN _app_product_familyallowed ();
+BOOLEAN _app_product_validmask (
+	_In_ ULONG mask
+);
+
+BOOLEAN _app_product_familyallowed (
+	_In_ BOOLEAN rebuilding
+);
 
 BOOLEAN _app_product_familyexcluded (
 	_In_ PITEM_APP app
@@ -392,7 +398,7 @@ BOOLEAN _app_autorules_isempty ();
 BOOLEAN _app_autorules_havepublisherrules ();
 
 _Ret_maybenull_
-PITEM_AUTORULE _app_autorules_add (
+PITEM_AUTORULE _app_autorules_load (
 	_In_opt_ PR_STRING publisher,
 	_In_opt_ PR_STRING path_pattern,
 	_In_ BOOLEAN is_allow

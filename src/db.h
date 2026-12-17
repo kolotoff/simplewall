@@ -37,6 +37,7 @@ typedef struct _DB_INFORMATION
 
 	ENUM_VERSION_XML version;
 	ENUM_TYPE_XML type;
+	BOOLEAN is_backup_recovery;
 } DB_INFORMATION, *PDB_INFORMATION;
 
 // Offset	Length	Description

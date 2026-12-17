@@ -548,11 +548,11 @@ VOID _app_db_parse_autorule (
 
 	if (!_r_obj_isstringempty (publisher))
 	{
-		rule = _app_autorules_add (publisher, NULL, is_allow);
+		rule = _app_autorules_load (publisher, NULL, is_allow);
 	}
 	else if (!_r_obj_isstringempty (path))
 	{
-		rule = _app_autorules_add (NULL, path, is_allow);
+		rule = _app_autorules_load (NULL, path, is_allow);
 	}
 
 	rule_id = _r_xml_getattribute_long64 (&db_info->xml_library, L"id");
@@ -872,9 +872,16 @@ static VOID _app_db_parse_products (
 		// Old or malformed group values must never opt into package trust.
 		if (mask & ~PRODUCT_ALL)
 			mask = 0;
-		else if ((mask & PRODUCT_STORE_GROUPS) == PRODUCT_STORE_GROUPS &&
+		// A rolling backup can predate a revocation. Never restore broad
+		// Store consent automatically from that older snapshot.
+		else if (!db_info->is_backup_recovery && (mask & PRODUCT_STORE_GROUPS) == PRODUCT_STORE_GROUPS &&
 			_r_xml_getattribute_boolean (&db_info->xml_library, L"store_family"))
+		{
 			mask |= PRODUCT_STORE_FAMILY;
+
+			if (_r_xml_getattribute_boolean (&db_info->xml_library, L"store_restart"))
+				mask |= PRODUCT_STORE_RESTART;
+		}
 	}
 
 	_app_product_loadmask (mask);
@@ -897,6 +904,9 @@ static VOID _app_db_save_products (
 
 	if (mask & PRODUCT_STORE_FAMILY)
 		_r_xml_setattribute_boolean (&db_info->xml_library, L"store_family", TRUE);
+
+	if (mask & PRODUCT_STORE_RESTART)
+		_r_xml_setattribute_boolean (&db_info->xml_library, L"store_restart", TRUE);
 
 	_r_xml_writeendelement (&db_info->xml_library);
 	_r_xml_writeendelement (&db_info->xml_library);

@@ -23,9 +23,19 @@ Under **Edit → Product permissions**, select **Desktop app**, **Command-line i
 
 The extra permission covers **every process carrying the matching Windows identity**, including future components before simplewall checks individual file signatures. It can cover processes outside the list of recognized executables. It uses the [Windows package family condition](https://learn.microsoft.com/en-us/windows/win32/fwp/filtering-condition-identifiers-) for **OpenAI.Codex_2p2nqsd0c76g0** on both outbound connect layers. The filter remains in place while Store registration and executable paths change. Connections that match an active permit can proceed immediately without a network alert.
 
-Some processes have no usable family claim. For example, the same bundled engine can run with a different identity when launched from a shell. Standalone daemons and CLI installations use the existing file checks. First attempts can still be blocked during simplewall startup, while filters are being rebuilt, or when the process lacks a matching claim. Normal alerts remain enabled for unresolved blocks.
+Some processes have no usable family claim. For example, the same bundled engine can run with a different identity when launched from a shell. Standalone daemons and CLI installations use the existing file checks. First attempts from these processes can still be blocked during startup. Normal alerts remain enabled for unresolved blocks.
 
-Explicit user block rules have higher priority. The family session includes higher-priority exceptions for blocked executables and app-specific restrictions. These exceptions follow the exact path of the original decision. Arbitrary publisher and folder denies cannot be checked in advance for future files. Any Auto-rule deny suspends family access. An active app timer, failed user block, unresolvable exclusion or missing layer support also prevents activation. Individual file verification and separate rules continue to operate.
+Explicit user block rules have higher priority. The family policy includes higher-priority exceptions for blocked executables and app-specific restrictions. These exceptions follow the exact path of the original decision. Arbitrary publisher and folder denies cannot be checked in advance for future files. Any Auto-rule deny suspends family access. An active app timer, failed user block, unresolvable exclusion or missing layer support also prevents activation. Individual file verification and separate rules continue to operate.
+
+### Keeping Codex connected across simplewall restarts
+
+With permanent filters enabled, select **Keep Store access and exclusions while simplewall is closed** under the Store family checkbox and save. This extra permission starts off, including on profiles that already trust the Store family. It keeps both outbound family filters and all their exclusions active after exit or a crash. The next startup replaces them together with the main rules in one [Windows Filtering Platform transaction](https://learn.microsoft.com/en-us/windows/win32/fwp/object-management). Matching processes can connect before the executable scan finishes.
+
+Windows removes these static filters when the Base Filtering Engine stops or Windows shuts down. After that, simplewall must apply the policy again. Clearing the option restores session-only behavior. Turning off family access removes the family permission. **Disable filters** removes the entire simplewall policy. Temporary filters and individual file grants always retain their original lifetime.
+
+Automatic recovery from the rolling profile backup restores individual component selections. Review and reselect Store family and restart access after recovery, since the backup may predate a revocation. An explicit profile import uses the selections in the chosen file.
+
+The GUI and command-line installer share one policy writer across Windows sessions. Use the GUI to apply changes while it is running. A concurrent `-install` exits without applying a second copy of the profile. A silent install records the conflict in the error log.
 
 ### Replies during a firewall refresh
 
@@ -98,7 +108,9 @@ Run the [public SDK build](../../AGENTS.md#public-sdk-compatibility-build) first
 
 Use a disposable Windows VM for live tests. Check incremental and full application for both address families, inbound blocks, a new signed release, a changed or removed file, updater expiry, manual denial, an overlapping rule, and failed verification. Restart and reload the profile. Revoke one group and confirm independent grants still work. Check session exit and **Disable filters** for leftover filters. Test the optional family condition separately on supported Windows versions.
 
-For the Store option, compare a launch through the registered application with a direct CLI launch. Check [GetPackageFamilyName](https://learn.microsoft.com/en-us/windows/win32/api/appmodel/nf-appmodel-getpackagefamilyname) for each process that owns a socket. Verify both family filters before the update and the first outbound request before any new per-file permit appears. Repeat with a manual block, a scoped rule, a publisher deny and a timer. Confirm that there is no family permit without its exclusions and that disabling the option closes the family session. Check an older profile with all six groups selected for absence of the extra permission.
+For the Store option, compare a launch through the registered application with a direct CLI launch. Check [GetPackageFamilyName](https://learn.microsoft.com/en-us/windows/win32/api/appmodel/nf-appmodel-getpackagefamilyname) for each process that owns a socket. Verify both family filters before the update and the first outbound request before any new per-file permit appears. Repeat with a manual block, a scoped rule, a publisher deny and a timer. Confirm that there is no family permit without its exclusions and that disabling the option removes the family policy. Check an older profile with all six groups selected for absence of the extra permission.
+
+For restart access, check the IPv4 and IPv6 family permit and exclusion weights before exit, during a pause with simplewall closed and throughout startup. Confirm that only the family permissions survive exit, that the replacement has new filter IDs and that explicit blocks win throughout. Repeat with restart access off and with temporary filters. In a disposable VM, verify that **Disable filters** also removes the static filters.
 
 ### Earlier Auto-rule verification
 

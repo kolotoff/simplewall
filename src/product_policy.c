@@ -3,8 +3,8 @@
 
 #include "global.h"
 
-// Consent is stored by product component. Generated WFP permits belong to a
-// dynamic session, never to the ordinary persistent executable allow list.
+// Consent is stored by product component. Generated executable permits
+// always belong to a dynamic session, even with Store restart access.
 static volatile LONG product_selection;
 static volatile LONG product_generation;
 static volatile LONG scan_pending;
@@ -32,12 +32,20 @@ ULONG _app_product_getmask ()
 	return (ULONG)_InterlockedCompareExchange (&product_selection, 0, 0);
 }
 
+BOOLEAN _app_product_validmask (
+	_In_ ULONG mask
+)
+{
+	return !(mask & ~(PRODUCT_ALL | PRODUCT_STORE_FAMILY | PRODUCT_STORE_RESTART)) &&
+		(!(mask & PRODUCT_STORE_FAMILY) || (mask & PRODUCT_STORE_GROUPS) == PRODUCT_STORE_GROUPS) &&
+		(!(mask & PRODUCT_STORE_RESTART) || (mask & PRODUCT_STORE_FAMILY));
+}
+
 VOID _app_product_loadmask (
 	_In_ ULONG mask
 )
 {
-	if ((mask & ~(PRODUCT_ALL | PRODUCT_STORE_FAMILY)) ||
-		((mask & PRODUCT_STORE_FAMILY) && (mask & PRODUCT_STORE_GROUPS) != PRODUCT_STORE_GROUPS))
+	if (!_app_product_validmask (mask))
 		mask = 0;
 
 	_InterlockedExchange (&product_selection, (LONG)mask);
@@ -46,7 +54,9 @@ VOID _app_product_loadmask (
 
 // A publisher or folder deny is evaluated in user mode, after the first
 // packet. It cannot safely be ruled out for unknown future package files.
-BOOLEAN _app_product_familyallowed ()
+BOOLEAN _app_product_familyallowed (
+	_In_ BOOLEAN rebuilding
+)
 {
 	PITEM_AUTORULE rule;
 	PITEM_RULE custom;
@@ -70,8 +80,10 @@ BOOLEAN _app_product_familyallowed ()
 
 	_r_queuedlock_releaseshared (&lock_autorules);
 
-	if (!allowed)
-		return FALSE;
+	// A full transaction checks each new block before adding the family
+	// filters. The old GUID arrays are empty on startup.
+	if (!allowed || rebuilding)
+		return allowed;
 
 	// Never rely on a higher-weight user block that failed to install.
 	_r_queuedlock_acquireshared (&lock_rules);
@@ -627,10 +639,14 @@ VOID _app_product_schedule (
 	PR_LIST apps, stale;
 	PITEM_APP app;
 
-	if (product_stopping || !_app_product_getmask () || _wfp_isfiltersapplying () || !_wfp_isfiltersinstalled ())
+	if (product_stopping || _wfp_isfiltersapplying ())
 		return;
 
+	// Also retry cleanup of inherited filters after a failed revocation.
 	_wfp_syncfamilyfilters ();
+
+	if (!_app_product_getmask () || !_wfp_isfiltersinstalled ())
+		return;
 
 	apps = _app_product_owned (PRODUCT_ALL, 0);
 	stale = _r_obj_createlist (4, NULL);
