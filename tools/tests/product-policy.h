@@ -51,6 +51,70 @@ static VOID _app_product_runscan (
 #undef _app_getappitem
 #undef _app_notify_getcontext
 
+static VOID check_reauthorization (
+	_Inout_ PITEM_APP app
+)
+{
+	FWPM_NET_EVENT_CLASSIFY_DROP2 drop = {0};
+	FWPM_NET_EVENT5 raw = {0};
+	ITEM_LOG_CALLBACK packet;
+	PITEM_LOG event = _r_obj_allocate (sizeof (ITEM_LOG), NULL);
+	LONG64 owner;
+
+	// Policy refresh triggered by an incoming QUIC reply on an outbound flow.
+	raw.type = FWPM_NET_EVENT_TYPE_CLASSIFY_DROP;
+	raw.classifyDrop = &drop;
+	drop.msFwpDirection = FWP_DIRECTION_IN;
+	drop.reauthReason = FWP_CONDITION_REAUTHORIZE_REASON_POLICY_CHANGE;
+	raw.header.flags = FWPM_NET_EVENT_FLAG_IP_PROTOCOL_SET | FWPM_NET_EVENT_FLAG_LOCAL_PORT_SET | FWPM_NET_EVENT_FLAG_REMOTE_PORT_SET;
+	raw.header.ipProtocol = IPPROTO_UDP;
+	raw.header.localPort = 60250;
+	raw.header.remotePort = 443;
+	EXPECT (log_struct_to_f (&packet, WINDOWS_10_RS5, &raw) && packet.direction == FWP_DIRECTION_INBOUND, L"Incoming reply");
+
+	event->path = app->original_path;
+	event->app_hash = app->app_hash;
+	event->protocol = packet.protocol;
+	event->local_port = packet.local_port;
+	event->remote_port = packet.remote_port;
+	event->is_default_block = TRUE;
+	event->event_sequence = 1;
+	event->af = AF_INET;
+	event->direction = _app_log_flowdirection (&FWPM_LAYER_ALE_AUTH_CONNECT_V4, packet.direction);
+	EXPECT (event->direction == FWP_DIRECTION_OUTBOUND && event->protocol == IPPROTO_UDP &&
+		event->remote_port == 443 && event->local_port == 60250, L"QUIC reply belongs to an outbound connection");
+	EXPECT (_app_log_flowdirection (&FWPM_LAYER_ALE_AUTH_CONNECT_V6, packet.direction) == FWP_DIRECTION_OUTBOUND,
+		L"IPv6 outbound reauthorization");
+	EXPECT (_app_product_action (app, PRODUCT_DESKTOP, event, &owner) == FWP_ACTION_PERMIT && !event->is_verified_desktop,
+		L"Reply uses normal outbound verification");
+	app->permit_sequence = event->event_sequence;
+	has_permit = TRUE;
+	EXPECT (_app_auto_covered (app, event) && !_app_notify_addobject (event) && !app->last_notify,
+		L"Committed outbound permit resolves a queued reply without prompting");
+	event->event_sequence++;
+	EXPECT (!_app_auto_covered (app, event), L"Later outbound failures stay visible");
+	event->event_sequence--;
+	has_permit = FALSE;
+	EXPECT (!_app_auto_covered (app, event), L"Missing permit stays visible");
+	has_permit = TRUE;
+	event->is_default_block = FALSE;
+	EXPECT (!_app_auto_covered (app, event), L"Explicit denies are independent of reply direction");
+
+	drop.msFwpDirection = FWP_DIRECTION_OUT;
+	EXPECT (log_struct_to_f (&packet, WINDOWS_10_RS5, &raw) && packet.direction == FWP_DIRECTION_OUTBOUND, L"Outgoing reply");
+	event->is_default_block = TRUE;
+	event->direction = _app_log_flowdirection (&FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, packet.direction);
+	EXPECT (event->direction == FWP_DIRECTION_INBOUND && !_app_auto_covered (app, event) &&
+		_app_product_action (app, PRODUCT_DESKTOP, event, &owner) == FWP_ACTION_CONTINUE, L"No inbound permit for reverse traffic");
+	EXPECT (_app_log_flowdirection (&FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, packet.direction) == FWP_DIRECTION_INBOUND,
+		L"IPv6 inbound reauthorization");
+	EXPECT (_app_log_flowdirection (&FWPM_LAYER_OUTBOUND_TRANSPORT_V4, packet.direction) == packet.direction,
+		L"Other layers preserve packet direction");
+	app->permit_sequence = 0;
+	has_permit = FALSE;
+	_r_obj_dereference (event);
+}
+
 static VOID check_mdns (
 	_In_ PR_STRING path,
 	_In_ BOOLEAN installed
@@ -99,6 +163,7 @@ static VOID check_mdns (
 	app->is_enabled = TRUE;
 	app->product_mask = group;
 	EXPECT (_app_product_filestamp (path, &app->product_file), L"Desktop stamp");
+	check_reauthorization (app);
 	EXPECT (!_app_auto_covered (app, event) && !_app_product_retiredalert (app, event),
 		L"Previous notification checks leave desktop mDNS pending");
 	EXPECT (!_app_notify_addobject (event), L"Verified mDNS after scan");

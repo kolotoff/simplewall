@@ -49,13 +49,14 @@ try {
             '_app_product_packagescan', '_app_product_packagechanged', '_app_product_shouldretire'
         'notifications.c' = '_app_notify_getapp_id', '_app_notify_getnextapp_id', '_app_notify_dismiss',
             '_app_notify_ismdns', '_app_notify_quietmdns', '_app_notify_addobject', '_app_notify_reconcile'
+        'log.c' = 'log_struct_to_f', '_app_log_flowdirection'
         'db.c' = '_app_db_parse_products', '_app_db_save_products'
         'profile.c' = '_app_autorules_clearblocks'
     }
     $functions = foreach ($source in $sources.Keys) {
         $contents = Get-Content -LiteralPath (Join-Path $root "src/$source") -Raw
         foreach ($name in $sources[$source]) {
-            $matchesFound = [regex]::Matches($contents, "(?ms)^(?:static )?(?:BOOLEAN|ULONG|VOID|FWP_ACTION_TYPE|LONG64|PR_LIST) (?:NTAPI )?$name \([^\r\n]*\r?\n.*?^\}(?=\r?$)")
+            $matchesFound = [regex]::Matches($contents, "(?ms)^(?:static |FORCEINLINE )?(?:BOOLEAN|ULONG|VOID|FWP_ACTION_TYPE|FWP_DIRECTION|LONG64|PR_LIST) (?:NTAPI )?$name \([^\r\n]*\r?\n.*?^\}(?=\r?$)")
             if ($matchesFound.Count -ne 1) { throw "Cannot isolate $name from $source." }
             $matchesFound.Value
         }

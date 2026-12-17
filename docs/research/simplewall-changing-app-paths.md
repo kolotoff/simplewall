@@ -27,6 +27,12 @@ Some processes have no usable family claim. For example, the same bundled engine
 
 Explicit user block rules have higher priority. The family session includes higher-priority exceptions for blocked executables and app-specific restrictions. These exceptions follow the exact path of the original decision. Arbitrary publisher and folder denies cannot be checked in advance for future files. Any Auto-rule deny suspends family access. An active app timer, failed user block, unresolvable exclusion or missing layer support also prevents activation. Individual file verification and separate rules continue to operate.
 
+### Replies during a firewall refresh
+
+When filters change, [Windows can reauthorize an existing connection on a reply packet](https://learn.microsoft.com/en-us/windows/win32/fwp/ale-re-authorization). For example, an incoming QUIC reply from UDP port 443 can trigger a check of an outbound connection. simplewall uses the Windows authorization layer to identify the flow direction. CONNECT is outbound and RECV_ACCEPT is inbound on both IPv4 and IPv6. Other layers keep the packet direction.
+
+A default drop from before a verified outbound permit was committed can then be reconciled with that permit. The original dropped packet may need a retry. A later failure or an explicit block still follows the normal notification settings.
+
 ### Inbound discovery after an update
 
 The Codex desktop executable can receive [multicast DNS](https://www.rfc-editor.org/rfc/rfc6762.html) queries from other devices on the network. The outbound permissions leave those packets blocked by default. Clicking **Allow** on an inbound alert creates a separate two-way exception for that version's executable.

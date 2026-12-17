@@ -574,6 +574,23 @@ VOID _wfp_logsetoption (
 		_r_log (LOG_LEVEL_WARNING, NULL, L"FwpmEngineSetOption0", L"FWPM_ENGINE_MONITOR_IPSEC_CONNECTIONS", status);
 }
 
+// A policy change can reauthorize a flow on a reply packet. The ALE layer
+// identifies the original flow even when msFwpDirection is reversed.
+// https://learn.microsoft.com/windows/win32/fwp/ale-re-authorization
+static FWP_DIRECTION _app_log_flowdirection (
+	_In_ LPCGUID layer,
+	_In_ UINT32 packet_direction
+)
+{
+	if (IsEqualGUID (layer, &FWPM_LAYER_ALE_AUTH_CONNECT_V4) || IsEqualGUID (layer, &FWPM_LAYER_ALE_AUTH_CONNECT_V6))
+		return FWP_DIRECTION_OUTBOUND;
+
+	if (IsEqualGUID (layer, &FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4) || IsEqualGUID (layer, &FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6))
+		return FWP_DIRECTION_INBOUND;
+
+	return (FWP_DIRECTION)packet_direction;
+}
+
 VOID CALLBACK _wfp_logcallback (
 	_In_ PITEM_LOG_CALLBACK log
 )
@@ -614,9 +631,6 @@ VOID CALLBACK _wfp_logcallback (
 		FwpmFreeMemory0 ((PVOID_PTR)&layer_ptr);
 		return;
 	}
-
-	if (IsEqualGUID (&layer_ptr->layerKey, &FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4) || IsEqualGUID (&layer_ptr->layerKey, &FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6))
-		log->direction = FWP_DIRECTION_INBOUND; // HACK!!! (issue #581)
 
 	RtlCopyMemory (&layer_guid, &layer_ptr->layerKey, sizeof (GUID));
 
@@ -793,7 +807,7 @@ VOID CALLBACK _wfp_logcallback (
 	ptr_log->is_system = (filter_weight == FWW_HIGHEST) || (filter_weight == FWW_IMPORTANT);
 	ptr_log->is_blocklist = (filter_weight == FWW_RULE_BLOCKLIST);
 
-	ptr_log->direction = (FWP_DIRECTION)log->direction;
+	ptr_log->direction = _app_log_flowdirection (&layer_guid, log->direction);
 	ptr_log->filter_id = log->filter_id;
 
 	ptr_log->is_myprovider = is_myprovider;
