@@ -92,10 +92,66 @@ BOOLEAN _app_notify_command (
 	return TRUE;
 }
 
+// At RECV_ACCEPT the multicast destination is the local address.
+// A unicast packet to the same port remains an ordinary alert.
+static BOOLEAN _app_notify_ismdns (
+	_In_ PITEM_LOG event
+)
+{
+	static const BYTE mdns4[] = {224, 0, 0, 251};
+	static const BYTE mdns6[] = {0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xfb};
+
+	if (event->direction != FWP_DIRECTION_INBOUND || event->protocol != IPPROTO_UDP || event->local_port != 5353)
+		return FALSE;
+
+	if (event->af == AF_INET)
+		return memcmp (&event->local_addr, mdns4, sizeof (mdns4)) == 0;
+
+	if (event->af == AF_INET6)
+		return memcmp (event->local_addr6.u.Byte, mdns6, sizeof (mdns6)) == 0;
+
+	return FALSE;
+}
+
+// Keep the default drop and its log entry. A multicast query shouldn't
+// prompt the user to replace an outbound grant with a two-way exception.
+static BOOLEAN _app_notify_quietmdns (
+	_In_ PITEM_APP app,
+	_In_ PITEM_LOG event
+)
+{
+	BOOLEAN quiet = FALSE;
+
+	if (!event->is_default_block || !_app_notify_ismdns (event) ||
+		(_app_product_getmask () & PRODUCT_STORE_SELECTION) != PRODUCT_STORE_SELECTION)
+		return FALSE;
+
+	if (app->type != DATA_APP_REGULAR || app->app_hash != event->app_hash || !event->path ||
+		!app->original_path || !app->real_path || !_r_str_isequal (&app->original_path->sr, &event->path->sr, TRUE) ||
+		!_r_str_isequal (&app->real_path->sr, &event->path->sr, TRUE))
+		return FALSE;
+
+	_r_queuedlock_acquireshared (&lock_transaction);
+
+	if (_wfp_isfamilyactive () && !app->manual_override && !app->auto_block_owner && !app->is_haveerrors &&
+		!app->timer && !_app_istimerset (app) && !_app_isapphaverule (app->app_hash, TRUE) &&
+		!_app_product_blockowner (app, PRODUCT_DESKTOP))
+	{
+		if (app->is_enabled)
+			quiet = app->product_mask == PRODUCT_DESKTOP && _app_product_iscurrent (app);
+		else
+			quiet = event->is_verified_desktop;
+	}
+
+	_r_queuedlock_releaseshared (&lock_transaction);
+	return quiet;
+}
+
 BOOLEAN _app_notify_addobject (
 	_In_ PITEM_LOG ptr_log
 )
 {
+	static BOOLEAN logged_mdns = FALSE;
 	PITEM_APP ptr_app;
 	LONG64 current_time, notification_timeout;
 	BOOLEAN is_shown;
@@ -107,8 +163,27 @@ BOOLEAN _app_notify_addobject (
 	notification_timeout = _r_config_getlong64 (L"NotificationsTimeout", NOTIFY_TIMEOUT_DEFAULT, NULL);
 	current_time = _r_unixtime_now ();
 	if (ptr_app->is_silent || (ptr_app->auto_block_owner && ptr_log->is_default_block) ||
-		(notification_timeout > 0 && current_time - ptr_app->last_notify <= notification_timeout) ||
-		_app_auto_covered (ptr_app, ptr_log) || _app_product_retiredalert (ptr_app, ptr_log))
+		(notification_timeout > 0 && current_time - ptr_app->last_notify <= notification_timeout))
+	{
+		_r_obj_dereference (ptr_app);
+		return FALSE;
+	}
+
+	if (_app_notify_quietmdns (ptr_app, ptr_log))
+	{
+		// Limit diagnostics to the first quiet drop per session.
+		if (!logged_mdns)
+		{
+			_r_log_v (LOG_LEVEL_DEBUG, NULL, L"Codex desktop mDNS blocked silently", 0,
+				L"layer=%s filter=%llu", _r_obj_getstringordefault (ptr_log->layer_name, L"unknown"), ptr_log->filter_id);
+			logged_mdns = TRUE;
+		}
+
+		_r_obj_dereference (ptr_app);
+		return FALSE;
+	}
+
+	if (_app_auto_covered (ptr_app, ptr_log) || _app_product_retiredalert (ptr_app, ptr_log))
 	{
 		_r_obj_dereference (ptr_app);
 		return FALSE;
@@ -117,6 +192,19 @@ BOOLEAN _app_notify_addobject (
 	ptr_app->last_notify = current_time;
 	_r_obj_swapreference ((PVOID_PTR)&ptr_app->notification, ptr_log);
 	is_shown = _app_notify_getwindow (ptr_log) != NULL;
+
+	// Diagnose a future unexpected Store prompt without recording paths,
+	// addresses or ports, or enabling network logging.
+	if (is_shown && (_app_product_getmask () & PRODUCT_STORE_FAMILY) && ptr_log->path &&
+		_r_str_findstring2 (&ptr_log->path->sr, L"\\OpenAI.Codex_", TRUE) != SIZE_MAX)
+	{
+		_r_log_v (LOG_LEVEL_DEBUG, NULL, L"Codex Store alert (path candidate)", 0,
+			L"layer=%s filter=%llu default=%d protocol=%u mdns=%d family_active=%d verified_desktop=%d grant_mask=%lu last_reason=%ld",
+			_r_obj_getstringordefault (ptr_log->layer_name, L"unknown"), ptr_log->filter_id, ptr_log->is_default_block,
+			(UINT)ptr_log->protocol, _app_notify_ismdns (ptr_log), _wfp_isfamilyactive (), ptr_log->is_verified_desktop,
+			ptr_app->product_mask, ptr_app->decision_reason);
+	}
+
 	_r_obj_dereference (ptr_app);
 
 	if (is_shown && _r_config_getboolean (L"IsNotificationsSound", TRUE, NULL) &&
@@ -133,9 +221,15 @@ VOID _app_notify_reconcile (
 )
 {
 	HWND hwnd;
+	BOOLEAN quiet_mdns;
 
-	if (!ptr_app->notification || (!_app_auto_covered (ptr_app, ptr_app->notification) &&
-		!_app_product_retiredalert (ptr_app, ptr_app->notification)))
+	if (!ptr_app->notification)
+		return;
+
+	quiet_mdns = _app_notify_quietmdns (ptr_app, ptr_app->notification);
+
+	if (!quiet_mdns && !_app_auto_covered (ptr_app, ptr_app->notification) &&
+		!_app_product_retiredalert (ptr_app, ptr_app->notification))
 		return;
 
 	// A product approval dialog can still own the foreground. Its caller
@@ -144,6 +238,11 @@ VOID _app_notify_reconcile (
 
 	if (hwnd && !IsWindowEnabled (hwnd) && _app_notify_getapp_id (hwnd) == ptr_app->app_hash)
 		return;
+
+	// Discovery may have arrived before verification. Its cooldown must
+	// not suppress the next unrelated connection after we retire the alert.
+	if (quiet_mdns)
+		ptr_app->last_notify = 0;
 
 	_app_notify_freeobject (hwnd, ptr_app);
 }

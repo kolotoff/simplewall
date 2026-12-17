@@ -19,13 +19,21 @@ The Visual Studio group includes the versioned VCTIP.exe tool. The updater cover
 
 ### First connections after a Codex Store update
 
-Under **Edit → Product permissions**, select **Desktop app**, **Command-line interface (CLI)** and **Verified helper programs**. To trust the whole Store package, also select **Trust all processes with the Codex Store family identity** and save. Clearing any of these four checkboxes revokes the family permission. Older profiles retain their previous scope. This option is separate from the experimental setting above.
+Under **Edit → Product permissions**, select **Desktop app**, **Command-line interface (CLI)** and **Verified helper programs**. To trust the whole Store package, also select **Trust all Codex Store family processes** and save. Clearing any of these four checkboxes revokes the family permission. Older profiles retain their previous scope. This option is separate from the experimental setting above.
 
 The extra permission covers **every process carrying the matching Windows identity**, including future components before simplewall checks individual file signatures. It can cover processes outside the list of recognized executables. It uses the [Windows package family condition](https://learn.microsoft.com/en-us/windows/win32/fwp/filtering-condition-identifiers-) for **OpenAI.Codex_2p2nqsd0c76g0** on both outbound connect layers. The filter remains in place while Store registration and executable paths change. Connections that match an active permit can proceed immediately without a network alert.
 
 Some processes have no usable family claim. For example, the same bundled engine can run with a different identity when launched from a shell. Standalone daemons and CLI installations use the existing file checks. First attempts can still be blocked during simplewall startup, while filters are being rebuilt, or when the process lacks a matching claim. Normal alerts remain enabled for unresolved blocks.
 
 Explicit user block rules have higher priority. The family session includes higher-priority exceptions for blocked executables and app-specific restrictions. These exceptions follow the exact path of the original decision. Arbitrary publisher and folder denies cannot be checked in advance for future files. Any Auto-rule deny suspends family access. An active app timer, failed user block, unresolvable exclusion or missing layer support also prevents activation. Individual file verification and separate rules continue to operate.
+
+### Inbound discovery after an update
+
+The Codex desktop executable can receive [multicast DNS](https://www.rfc-editor.org/rfc/rfc6762.html) queries from other devices on the network. The outbound permissions leave those packets blocked by default. Clicking **Allow** on an inbound alert creates a separate two-way exception for that version's executable.
+
+With Store family access active, simplewall keeps default inbound drops for the verified desktop app silent when they target UDP port 5353 at `224.0.0.251` or `ff02::fb`. The app must pass the desktop identity check for the event or already have a current verified desktop grant. These drops remain in the network log when logging is enabled. Unicast traffic on the same port, other inbound traffic, outbound failures and explicit rules keep their normal notification behavior.
+
+With debug logging enabled, `simplewall_debug.log` records the first **Codex desktop mDNS blocked silently** decision per session. If a prompt appears with family access selected, look for **Codex Store alert (path candidate)**. The entry separates the inbound event's desktop verification from the app's current grant mask and last decision code. It also records the WFP layer, filter ID, protocol, default-block and mDNS flags and family status. Neither entry includes paths, addresses or ports. These checks use executable paths. Events identified only by a package SID retain their normal notification behavior.
 
 ## Other Windows applications
 

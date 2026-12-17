@@ -258,7 +258,7 @@ LONG64 _app_product_blockowner (
 FWP_ACTION_TYPE _app_product_action (
 	_In_ PITEM_APP ptr_app,
 	_In_ ULONG group,
-	_In_opt_ PITEM_LOG event,
+	_Inout_opt_ PITEM_LOG event,
 	_Out_ PLONG64 owner
 )
 {
@@ -268,7 +268,12 @@ FWP_ACTION_TYPE _app_product_action (
 		return FWP_ACTION_BLOCK;
 
 	if (event && event->direction != FWP_DIRECTION_OUTBOUND)
+	{
+		// An inbound packet can arrive before the Store scan. Keep the
+		// worker's verified identity for this notification only.
+		event->is_verified_desktop = group == PRODUCT_DESKTOP;
 		return FWP_ACTION_CONTINUE;
+	}
 
 	return FWP_ACTION_PERMIT;
 }

@@ -47,7 +47,8 @@ try {
             '_app_auto_covered', '_app_product_filestamp', '_app_product_iscurrent', '_app_product_blockowner',
             '_app_product_action', '_app_product_isgenerated', '_app_product_owned', '_app_product_retiredalert',
             '_app_product_packagescan', '_app_product_packagechanged', '_app_product_shouldretire'
-        'notifications.c' = '_app_notify_getapp_id', '_app_notify_getnextapp_id', '_app_notify_dismiss'
+        'notifications.c' = '_app_notify_getapp_id', '_app_notify_getnextapp_id', '_app_notify_dismiss',
+            '_app_notify_ismdns', '_app_notify_quietmdns', '_app_notify_addobject', '_app_notify_reconcile'
         'db.c' = '_app_db_parse_products', '_app_db_save_products'
         'profile.c' = '_app_autorules_clearblocks'
     }

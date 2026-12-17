@@ -2889,7 +2889,7 @@ BOOLEAN _app_autorules_applytoapp (
 	_In_opt_ HWND hwnd,
 	_In_ PITEM_APP ptr_app,
 	_In_ BOOLEAN is_allowsync,
-	_In_opt_ PITEM_LOG ptr_log
+	_Inout_opt_ PITEM_LOG ptr_log
 )
 {
 	AUTORULE_DECISION decision = {0};

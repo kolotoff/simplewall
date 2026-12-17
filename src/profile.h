@@ -333,7 +333,7 @@ BOOLEAN _app_product_isgenerated (
 FWP_ACTION_TYPE _app_product_action (
 	_In_ PITEM_APP ptr_app,
 	_In_ ULONG group,
-	_In_opt_ PITEM_LOG event,
+	_Inout_opt_ PITEM_LOG event,
 	_Out_ PLONG64 owner
 );
 
@@ -434,7 +434,7 @@ BOOLEAN _app_autorules_applytoapp (
 	_In_opt_ HWND hwnd,
 	_In_ PITEM_APP ptr_app,
 	_In_ BOOLEAN is_allowsync,
-	_In_opt_ PITEM_LOG ptr_log
+	_Inout_opt_ PITEM_LOG ptr_log
 );
 
 ULONG _app_autorules_countpending (

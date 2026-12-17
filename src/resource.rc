@@ -901,7 +901,7 @@ BEGIN
 	IDS_PRODUCT_PERMISSIONS "Product permissions"
 	IDS_PRODUCT_ALLOW "Allow this product and future updates..."
 	IDS_PRODUCT_SCOPE "While simplewall runs, allow outbound connections for selected signed components and future updates. Store family access is a separate, broader permission."
-	IDS_PRODUCT_STORE_FAMILY "Trust all processes with the Codex Store family identity across updates, including new components, before individual file checks."
+	IDS_PRODUCT_STORE_FAMILY "Trust all Codex Store family processes before file checks, including future updates. Keep blocked desktop mDNS traffic silent."
 	IDS_PRODUCT_STORE_INACTIVE "Store family access is selected but inactive. Check filter status, Windows support, block rules and timers. Individual file checks still apply."
 	IDS_PRODUCT_CODEX "OpenAI Codex"
 	IDS_PRODUCT_DESKTOP "Desktop app"

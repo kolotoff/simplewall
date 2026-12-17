@@ -273,6 +273,7 @@ typedef struct _ITEM_LOG
 	FILETIME event_time; // original WFP time, before conversion to whole seconds
 	FILETIME received_time;
 	BOOLEAN is_default_block;
+	BOOLEAN is_verified_desktop; // event-time identity only, never grants access
 
 	ULONG app_hash;
 

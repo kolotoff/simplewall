@@ -3,6 +3,8 @@
 static volatile LONG product_selection, product_generation;
 static volatile LONG package_generation, package_pending, product_stopping;
 static BOOLEAN has_timer, has_rule, has_permit;
+static BOOLEAN active_family;
+static ULONG prompts, sounds, diagnostics, quiet_reports;
 static NOTIFY_CONTEXT popup;
 static ULONG closes;
 static ULONG queued, scans;
@@ -26,15 +28,165 @@ static VOID _app_product_runscan (
 #define _app_getappitem(hash) ((PITEM_APP)_r_obj_findhashtablepointer (apps_table, hash))
 #define DestroyWindow(window) (++closes)
 #define _wfp_isfiltersinstalled() TRUE
+#define _wfp_isfamilyactive() active_family
+#undef _r_config_getlong64
+#define _r_config_getlong64(key, default_value, section) (default_value)
+#define _r_log_v(level, tray, title, ...) (wcscmp (title, L"Codex desktop mDNS blocked silently") ? ++diagnostics : ++quiet_reports)
+#define _app_notify_getwindow(event) ((event) ? (++prompts, (HWND)&popup) : NULL)
+#define _app_notify_freeobject(window, app) _r_obj_clearreference ((PVOID_PTR)&(app)->notification)
+#define _r_wnd_isfullscreenmode() FALSE
+#define _app_notify_playsound() (++sounds)
 #define _r_workqueue_queueitem(queue, worker, context) (++queued)
 #include "product-policy.inc"
 #undef _r_workqueue_queueitem
+#undef _app_notify_playsound
+#undef _r_wnd_isfullscreenmode
+#undef _app_notify_freeobject
+#undef _app_notify_getwindow
+#undef _r_log_v
+#undef _r_config_getlong64
+#undef _wfp_isfamilyactive
 #undef _wfp_isfiltersinstalled
 #undef DestroyWindow
 #undef _app_getappitem
 #undef _app_notify_getcontext
 
-static VOID check_package_scan ()
+static VOID check_mdns (
+	_In_ PR_STRING path,
+	_In_ BOOLEAN installed
+)
+{
+	PITEM_APP app = _r_obj_allocate (sizeof (ITEM_APP), NULL);
+	PITEM_LOG event = _r_obj_allocate (sizeof (ITEM_LOG), NULL);
+	ITEM_AUTORULE deny = {0};
+	ULONG group = PRODUCT_DESKTOP;
+	BOOLEAN temporary;
+	LONG64 owner;
+
+	// Exercise the actual installed desktop identity when present. Without
+	// the Store package use the fixture only for the file stamp check.
+	if (installed)
+	{
+		group = _app_product_identify (path, &temporary);
+		EXPECT (group == PRODUCT_DESKTOP && !temporary, L"Verify installed Codex desktop before replay");
+	}
+
+	prompts = sounds = diagnostics = 0;
+	_app_product_loadmask (PRODUCT_STORE_SELECTION);
+	active_family = TRUE;
+	apps_table = _r_obj_createhashtablepointer (1);
+	autorules_list = _r_obj_createlist (1, NULL);
+	app->app_hash = event->app_hash = 42;
+	app->type = DATA_APP_REGULAR;
+	app->original_path = app->real_path = path;
+	event->path = _r_obj_createstring2 (&path->sr);
+	_r_str_tolower (&event->path->sr);
+	_r_obj_addhashtablepointer (apps_table, app->app_hash, app);
+	event->is_default_block = TRUE;
+	event->event_sequence = 1;
+	event->direction = FWP_DIRECTION_INBOUND;
+	event->af = AF_INET;
+	event->local_addr.S_un.S_addr = _r_byteswap_ulong (0xe00000fb);
+	event->protocol = IPPROTO_UDP;
+	event->local_port = event->remote_port = 5353;
+
+	EXPECT (!_app_notify_quietmdns (app, event), L"Unverified desktop still prompts");
+	EXPECT (_app_product_action (app, PRODUCT_HELPERS, event, &owner) == FWP_ACTION_CONTINUE &&
+		!_app_notify_quietmdns (app, event), L"Verified helper still prompts");
+	EXPECT (_app_product_action (app, group, event, &owner) == FWP_ACTION_CONTINUE, L"No mDNS permit");
+	EXPECT (!_app_notify_addobject (event) && !app->is_enabled && !app->is_silent, L"Verified mDNS before scan remains blocked");
+	event->is_verified_desktop = FALSE;
+	app->is_enabled = TRUE;
+	app->product_mask = group;
+	EXPECT (_app_product_filestamp (path, &app->product_file), L"Desktop stamp");
+	EXPECT (!_app_auto_covered (app, event) && !_app_product_retiredalert (app, event),
+		L"Previous notification checks leave desktop mDNS pending");
+	EXPECT (!_app_notify_addobject (event), L"Verified mDNS after scan");
+	EXPECT (!app->notification && !app->last_notify && !prompts && !sounds && !diagnostics, L"No queue, cooldown, window or sound");
+	EXPECT (quiet_reports == 1, L"Only one quiet discovery diagnostic per session");
+
+	app->product_file.nFileSizeLow++;
+	EXPECT (!_app_notify_quietmdns (app, event), L"Replaced executable");
+	app->product_file.nFileSizeLow--;
+	event->app_hash++;
+	EXPECT (!_app_notify_quietmdns (app, event), L"Unrelated app");
+	event->app_hash--;
+	PR_STRING original = event->path;
+	event->path = _r_obj_createstring (L"C:\\other\\app\\ChatGPT.exe");
+	EXPECT (!_app_notify_quietmdns (app, event), L"Same hash with unrelated executable");
+	_r_obj_dereference (event->path);
+	event->path = original;
+	app->product_mask = PRODUCT_CLI;
+	EXPECT (!_app_notify_quietmdns (app, event), L"CLI does not inherit desktop behavior");
+	app->product_mask = PRODUCT_DESKTOP;
+	_app_product_loadmask (PRODUCT_ALL);
+	EXPECT (!_app_notify_quietmdns (app, event), L"Family consent required");
+	_app_product_loadmask (PRODUCT_STORE_SELECTION);
+	active_family = FALSE;
+	EXPECT (!_app_notify_quietmdns (app, event), L"Inactive family session");
+	active_family = TRUE;
+	app->manual_override = TRUE;
+	EXPECT (!_app_notify_quietmdns (app, event), L"Manual decision");
+	app->manual_override = FALSE;
+	has_rule = TRUE;
+	EXPECT (!_app_notify_quietmdns (app, event), L"App rule takes precedence");
+	has_rule = FALSE;
+	has_timer = TRUE;
+	EXPECT (!_app_notify_quietmdns (app, event), L"Timer takes precedence");
+	has_timer = FALSE;
+	deny.publisher = _r_obj_createstring (PRODUCT_SIGNER_CODEX);
+	deny.rule_id = 77;
+	_r_obj_addlistitem (autorules_list, &deny, NULL);
+	EXPECT (!_app_notify_quietmdns (app, event), L"Publisher deny takes precedence");
+	deny.is_allow = TRUE;
+	event->is_default_block = FALSE;
+	EXPECT (!_app_notify_quietmdns (app, event), L"Other filters stay visible");
+	event->is_default_block = TRUE;
+	event->direction = FWP_DIRECTION_OUTBOUND;
+	EXPECT (!_app_notify_quietmdns (app, event), L"Outbound multicast stays visible");
+	event->direction = FWP_DIRECTION_INBOUND;
+	event->protocol = IPPROTO_TCP;
+	EXPECT (!_app_notify_quietmdns (app, event), L"TCP stays visible");
+	event->protocol = IPPROTO_UDP;
+	event->local_port = 5355;
+	EXPECT (!_app_notify_quietmdns (app, event), L"Other local port");
+	event->local_port = 5353;
+	event->af = AF_INET6;
+	RtlZeroMemory (&event->local_addr6, sizeof (event->local_addr6));
+	event->local_addr6.u.Byte[0] = 0xff;
+	event->local_addr6.u.Byte[1] = 2;
+	event->local_addr6.u.Byte[15] = 0xfb;
+	EXPECT (_app_notify_quietmdns (app, event), L"IPv6 link-local mDNS");
+	event->local_addr6.u.Byte[1] = 5;
+	EXPECT (!_app_notify_quietmdns (app, event), L"Other IPv6 multicast scope");
+
+	// A real enqueue starts a cooldown. Reconciliation must retire both
+	// the stale discovery event and its cooldown once family access returns.
+	event->af = AF_INET;
+	event->local_addr.S_un.S_addr = _r_byteswap_ulong (0xe00000fb);
+	active_family = FALSE;
+	EXPECT (_app_notify_addobject (event) && app->notification == event && app->last_notify, L"Queue while inactive");
+	EXPECT (!_app_notify_addobject (event) && prompts == 1, L"Normal notification cooldown is active");
+	active_family = TRUE;
+	_app_notify_reconcile (app);
+	EXPECT (!app->notification && !app->last_notify, L"Recheck queued discovery after verification");
+	event->event_sequence++;
+	event->local_addr.S_un.S_addr = _r_byteswap_ulong (0xc0a80101);
+	EXPECT (_app_notify_addobject (event) && app->notification == event && prompts == 2 && sounds == 2,
+		L"Unicast on the same port still opens a prompt");
+	EXPECT (diagnostics == (installed ? 2u : 0u), L"Diagnose only Store path candidates");
+	_r_obj_clearreference ((PVOID_PTR)&app->notification);
+	_r_obj_dereference (deny.publisher);
+	_r_obj_clearreference ((PVOID_PTR)&autorules_list);
+	_r_obj_clearreference ((PVOID_PTR)&apps_table);
+	_r_obj_dereference (event->path);
+	_r_obj_dereference (event);
+	active_family = FALSE;
+}
+
+static VOID check_package_scan (
+	_In_ PR_STRING fixture
+)
 {
 	LONG generation;
 	ITEM_APP app = {0};
@@ -63,7 +215,11 @@ static VOID check_package_scan ()
 		EXPECT (!_app_product_shouldretire (&app, empty), L"Older scan cannot retire a verified replacement");
 		app.product_file.nFileSizeLow++;
 		EXPECT (_app_product_shouldretire (&app, empty), L"Changed identity can still be retired");
+		check_mdns (app.original_path, TRUE);
 	}
+
+	if (_r_obj_isempty (paths))
+		check_mdns (fixture, FALSE);
 
 	_r_obj_dereference (empty);
 	_r_obj_dereference (paths);

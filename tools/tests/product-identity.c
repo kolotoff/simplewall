@@ -397,7 +397,7 @@ int wmain (int argc, wchar_t **argv)
 
 	fixture = _r_obj_concatstrings (2, argv[1], L"\\fixture1.tmp" DOWNLOAD);
 	check_policy (fixture);
-	check_package_scan ();
+	check_package_scan (fixture);
 	check_notifications (argv[1]);
 	check_filters (fixture);
 	check_family_filters ();
